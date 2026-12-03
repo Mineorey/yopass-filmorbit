@@ -3,7 +3,7 @@ import { MockAPI } from './helpers/mock-api';
 import { mockResponses, testFiles } from './helpers/test-data';
 
 // FilmOrbit Safe: the ground rules box sits on the create pages only.
-const TITLE = 'Kurz vorab: So bleibt es sicher';
+const TITLE = 'Kurz vorab';
 
 test.describe('Safety rules', () => {
   let mockAPI: MockAPI;
@@ -25,10 +25,9 @@ test.describe('Safety rules', () => {
     const rules = page.getByRole('complementary', { name: TITLE });
     await expect(rules).toBeVisible();
     await expect(rules.locator('li')).toHaveText([
-      'Trag nur die Zugangsdaten ein, also z. B. Benutzername und Passwort, aber nicht, wofür sie sind (keine Plattform, Webadresse oder Firmennamen).',
-      'Wofür die Daten sind, schreibst du uns einfach in die E-Mail, mit der du den Link schickst.',
+      'Trag nur die Zugangsdaten ein, nicht, wofür sie sind (keine Plattform, Webadresse oder Firma).',
+      'Wissen wir noch nicht, wofür die Daten sind, sag es uns in der E-Mail mit dem Link oder kurz am Telefon.',
       'Schick den Link nur an uns, nie in Gruppen-Chats oder öffentlich.',
-      'Melden wir dir, dass der Link bei uns nicht mehr funktioniert, ändere das Passwort bitte sofort.',
     ]);
 
     await page.fill('textarea#secret', 'geheim');

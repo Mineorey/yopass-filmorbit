@@ -23,7 +23,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-it('lists the four ground rules under a labelled title', async () => {
+it('lists the three ground rules under a labelled title', async () => {
   await act(async () => root.render(<SafetyRules />));
   const aside = container.querySelector('aside')!;
   const title = document.getElementById(
@@ -37,6 +37,5 @@ it('lists the four ground rules under a labelled title', async () => {
     'filmorbit.safetyRuleData',
     'filmorbit.safetyRulePurpose',
     'filmorbit.safetyRuleRecipient',
-    'filmorbit.safetyRuleCompromised',
   ]);
 });

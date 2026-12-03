@@ -9,7 +9,6 @@ const RULES = [
   'filmorbit.safetyRuleData',
   'filmorbit.safetyRulePurpose',
   'filmorbit.safetyRuleRecipient',
-  'filmorbit.safetyRuleCompromised',
 ] as const;
 
 export default function SafetyRules() {
@@ -20,14 +19,14 @@ export default function SafetyRules() {
     <aside
       aria-labelledby={titleId}
       data-testid="safety-rules"
-      className="mb-5 flex gap-3 rounded-box border border-info/30 bg-info/10 p-4 text-sm text-base-content"
+      className="mb-5 flex gap-2.5 rounded-box border border-info/30 bg-info/10 px-4 py-3 text-sm text-base-content"
     >
       <InfoIcon className="mt-0.5 size-5 shrink-0 text-info" />
       <div className="min-w-0">
-        <h3 id={titleId} className="mb-1.5 font-semibold">
+        <h3 id={titleId} className="mb-1 font-semibold">
           {t('filmorbit.safetyTitle')}
         </h3>
-        <ul className="list-disc space-y-1 ps-4 text-base-content/80">
+        <ul className="list-disc space-y-0.5 ps-4 text-base-content/80">
           {RULES.map(rule => (
             <li key={rule}>{t(rule)}</li>
           ))}

@@ -27,7 +27,6 @@ function CopyButton({
   label,
   copyLabel,
   copiedLabel,
-  size = 'sm',
 }: {
   copied: boolean;
   onClick: () => void;
@@ -35,12 +34,11 @@ function CopyButton({
   label: string;
   copyLabel: string;
   copiedLabel: string;
-  size?: 'sm' | 'md';
 }) {
   return (
     <button
       type="button"
-      className={`btn ${size === 'sm' ? 'btn-sm self-start sm:mt-1' : 'w-full sm:w-auto sm:mt-0.5'} font-medium transition-all duration-200 shrink-0 ${copied ? 'btn-success animate-copy-confirm' : 'btn-primary'}`}
+      className={`btn w-full sm:w-32 font-medium transition-all duration-200 shrink-0 ${copied ? 'btn-success animate-copy-confirm' : 'btn-primary'}`}
       onClick={onClick}
       title={title}
       aria-label={label}
@@ -132,9 +130,9 @@ function Result({
           <p className="mt-1 mb-4 text-base-content/80">
             {t('filmorbit.sendText')}
           </p>
-          <div className="flex flex-col-reverse gap-3 sm:flex-row sm:items-start">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+            <ValueBox value={oneClickLink} />
             <CopyButton
-              size="md"
               copied={isCopied('oneClick')}
               onClick={() => copy(oneClickLink, 'oneClick')}
               title="Copy one-click link"
@@ -142,7 +140,6 @@ function Result({
               copyLabel={t('common.copy')}
               copiedLabel={t('common.copied')}
             />
-            <ValueBox value={oneClickLink} />
           </div>
           {oneTime && (
             <p className="mt-4 text-sm text-base-content/80">
@@ -154,7 +151,7 @@ function Result({
 
       <section
         aria-labelledby={`${id}-separate`}
-        className={`mb-4 p-5 rounded-box animate-result-enter ${
+        className={`mb-4 p-5 sm:p-6 rounded-box animate-result-enter ${
           showOneClick
             ? 'border border-base-300 bg-base-200/50'
             : 'border-2 border-primary bg-primary/5 shadow-sm'
@@ -163,41 +160,39 @@ function Result({
       >
         <h3
           id={`${id}-separate`}
-          className={`font-semibold tracking-tight text-base-content ${
-            showOneClick ? 'text-base' : 'text-xl'
-          }`}
+          className="text-xl font-semibold tracking-tight text-base-content"
         >
           {showOneClick
             ? t('filmorbit.separateTitle')
             : t('filmorbit.separateOnlyTitle')}
         </h3>
-        <p className="mt-1 mb-4 text-sm text-base-content/80">
+        <p className="mt-1 mb-5 text-base-content/80">
           {t('filmorbit.separateText')}
         </p>
-        <ol className="space-y-4">
+        <ol className="space-y-5">
           {separateSteps.map((step, index) => (
-            <li key={step.key} className="flex gap-3">
-              <span
-                aria-hidden="true"
-                className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full bg-primary text-xs font-bold text-primary-content"
-              >
-                {index + 1}
-              </span>
-              <div className="min-w-0 flex-1">
-                <div className="mb-2 text-sm font-semibold text-base-content">
+            <li key={step.key}>
+              <div className="mb-2 flex items-center gap-2.5">
+                <span
+                  aria-hidden="true"
+                  className="flex size-7 shrink-0 items-center justify-center rounded-full bg-primary text-sm font-bold text-primary-content"
+                >
+                  {index + 1}
+                </span>
+                <span className="font-semibold text-base-content">
                   {step.label}
-                </div>
-                <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-start sm:gap-3">
-                  <CopyButton
-                    copied={isCopied(step.key)}
-                    onClick={() => copy(step.value, step.key)}
-                    title={step.title}
-                    label={step.copyLabel}
-                    copyLabel={t('common.copy')}
-                    copiedLabel={t('common.copied')}
-                  />
-                  <ValueBox value={step.value} />
-                </div>
+                </span>
+              </div>
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+                <ValueBox value={step.value} />
+                <CopyButton
+                  copied={isCopied(step.key)}
+                  onClick={() => copy(step.value, step.key)}
+                  title={step.title}
+                  label={step.copyLabel}
+                  copyLabel={t('common.copy')}
+                  copiedLabel={t('common.copied')}
+                />
               </div>
             </li>
           ))}
