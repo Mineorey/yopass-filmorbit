@@ -46,15 +46,15 @@ async function render() {
   return container.querySelector<HTMLAnchorElement>('a[href="/"]')!;
 }
 
-it('shows the FilmOrbit logo linking to filmorbit.de and the app name', async () => {
+it('links the FilmOrbit logo and the app name to the app home', async () => {
   const home = await render();
+  expect(container.querySelectorAll('a[href="/"]')).toHaveLength(1);
   expect(home.textContent).toBe('FilmOrbit Safe');
-  const site = container.querySelector<HTMLAnchorElement>(
-    'a[href="https://filmorbit.de"]',
-  )!;
-  const image = site.querySelector('img')!;
+  const image = home.querySelector('img')!;
   expect(image.getAttribute('src')).toBe('/filmorbit-logo.png');
-  expect(image.alt).toBe('FilmOrbit');
+  // Decorative inside the link, whose text already says FilmOrbit Safe.
+  expect(image.alt).toBe('');
+  expect(container.querySelector('a[href^="https://filmorbit.de"]')).toBeNull();
   expect(container.textContent).not.toContain('Yopass');
 });
 
