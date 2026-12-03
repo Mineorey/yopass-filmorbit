@@ -14,6 +14,7 @@ import { useSecretForm } from '@shared/hooks/useSecretForm';
 import { SecretOptions } from '@shared/components/SecretOptions';
 import Result from '@features/display-secret/Result';
 import { ShowModeSwitch } from '@features/ModeSwitch';
+import SafetyRules from '@features/SafetyRules';
 
 export default function CreateSecret() {
   const { t } = useTranslation();
@@ -144,6 +145,7 @@ export default function CreateSecret() {
       <h2 className="text-3xl font-medium tracking-tight mb-4">
         {t('create.title')}
       </h2>
+      <SafetyRules />
       <p className="mb-4 text-base-content/70">{t('filmorbit.introText')}</p>
       <form
         onSubmit={handleSubmit(onSubmit)}
