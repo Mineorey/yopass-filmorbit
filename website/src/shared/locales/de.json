@@ -305,8 +305,15 @@
     "introFile": "Wähle die Datei aus, die du uns schicken möchtest, z. B. eine Schlüsseldatei oder ein Zertifikat. Sie wird in deinem Browser verschlüsselt, bevor sie hochgeladen wird.",
     "helpExpiration": "Danach funktioniert der Link nicht mehr, auch wenn ihn noch niemand geöffnet hat. 1 Stunde nur wählen, wenn wir gerade gemeinsam im Termin sind.",
     "helpOneTime": "An: Das Geheimnis wird nach dem ersten Öffnen sofort gelöscht. Aus: Es lässt sich bis zum Ablauf mehrmals öffnen.",
-    "nextTitle": "Und jetzt?",
-    "nextOneClick": "Schick uns den Ein-Klick-Link, z. B. per E-Mail. Mehr ist nicht nötig – der Schlüssel steckt schon im Link.",
-    "nextSeparate": "Schick uns den Kurzlink und den Entschlüsselungsschlüssel getrennt über zwei verschiedene Wege, z. B. den Link per E-Mail und den Schlüssel per Telefon oder SMS."
+    "reminderText": "Der Link funktioniert nur ein einziges Mal. Öffne ihn deshalb nicht selbst.",
+    "sendTitle": "Schick uns diesen Link",
+    "sendText": "Zum Beispiel per E-Mail. Mehr brauchen wir nicht.",
+    "sendReassurance": "Für die meisten Fälle reicht das völlig: Der Link funktioniert nur ein einziges Mal. Hätte ihn jemand vor uns geöffnet, würden wir das sofort merken, weil er bei uns dann nicht mehr geht.",
+    "separateTitle": "Noch sicherer: Kurzlink und Schlüssel getrennt schicken",
+    "separateOnlyTitle": "Schick uns Kurzlink und Schlüssel getrennt",
+    "separateText": "Schick uns den Kurzlink und den Schlüssel auf zwei verschiedenen Wegen, z. B. den Link per E-Mail und den Schlüssel per Telefon oder WhatsApp. Wer nur eins von beiden hat, kann nichts lesen. Wichtig: Stehen beide in derselben Nachricht, bringt das keinen Vorteil.",
+    "copyOneClick": "Link kopieren",
+    "copyShortLink": "Kurzlink kopieren",
+    "copyKey": "Schlüssel kopieren"
   }
 }

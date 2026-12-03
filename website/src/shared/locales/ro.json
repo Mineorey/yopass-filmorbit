@@ -306,8 +306,15 @@
     "introFile": "Choose the file you want to send us, e.g. a key file or certificate. It is encrypted in your browser before it is uploaded.",
     "helpExpiration": "After this time the link stops working, even if nobody has opened it yet. Only choose 1 hour if we are in a meeting together right now.",
     "helpOneTime": "On: the secret is deleted right after it is first opened. Off: it can be opened several times until it expires.",
-    "nextTitle": "What now?",
-    "nextOneClick": "Send us the one-click link, e.g. by email. That is all: the key is already part of the link.",
-    "nextSeparate": "Send us the short link and the decryption key separately through two different channels, e.g. the link by email and the key by phone or SMS."
+    "reminderText": "The link works only once, so do not open it yourself.",
+    "sendTitle": "Send us this link",
+    "sendText": "For example by email. That is all we need.",
+    "sendReassurance": "In most cases that is completely enough: the link works only once. If someone opened it before us, we would notice right away because it would no longer work for us.",
+    "separateTitle": "Even safer: send the short link and the key separately",
+    "separateOnlyTitle": "Send us the short link and the key separately",
+    "separateText": "Send us the short link and the key through two different channels, e.g. the link by email and the key by phone or WhatsApp. Anyone who has only one of them cannot read anything. Important: if both are in the same message, there is no benefit.",
+    "copyOneClick": "Copy link",
+    "copyShortLink": "Copy short link",
+    "copyKey": "Copy key"
   }
 }
