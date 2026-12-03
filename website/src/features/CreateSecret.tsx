@@ -27,10 +27,6 @@ export default function CreateSecret() {
     setReadReceipt,
     oneTime,
     setOneTime,
-    generateKey,
-    setGenerateKey,
-    customPassword,
-    setCustomPassword,
     result,
     setResult,
     getPassword,
@@ -195,10 +191,6 @@ export default function CreateSecret() {
           setValue={setValue}
           oneTime={oneTime}
           setOneTime={setOneTime}
-          generateKey={generateKey}
-          setGenerateKey={setGenerateKey}
-          customPassword={customPassword}
-          setCustomPassword={setCustomPassword}
           requireAuth={requireAuth}
           setRequireAuth={setRequireAuth}
           readReceipt={readReceipt}

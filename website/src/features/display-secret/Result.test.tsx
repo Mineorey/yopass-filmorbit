@@ -53,9 +53,3 @@ it('tells to send link and key separately without a one-click link', async () =>
   expect(container.textContent).toContain('filmorbit.nextSeparate');
   expect(container.textContent).not.toContain('filmorbit.nextOneClick');
 });
-
-it('tells to send a custom password through another channel', async () => {
-  await render(true);
-  expect(container.textContent).toContain('filmorbit.nextCustomPassword');
-  expect(container.textContent).not.toContain('filmorbit.nextOneClick');
-});

@@ -36,16 +36,12 @@ test.describe('File Upload', () => {
         'label:has-text("Einmaliger Download") input[type="checkbox"]',
       ),
     ).toBeChecked();
-    await expect(
-      page.locator(
-        'label:has-text("Entschlüsselungsschlüssel generieren") input[type="checkbox"]',
-      ),
-    ).toBeChecked();
 
-    // Check custom password field is not visible by default
+    // The key is always generated: no key toggle, no custom password field
     await expect(
-      page.locator('input[placeholder="Gib dein Passwort ein..."]'),
-    ).not.toBeVisible();
+      page.locator('label:has-text("Entschlüsselungsschlüssel generieren")'),
+    ).toHaveCount(0);
+    await expect(page.locator('input[type="password"]')).toHaveCount(0);
 
     // Check submit button is disabled by default (no file selected)
     await expect(page.locator('button[type="submit"]')).toBeDisabled();
@@ -113,70 +109,6 @@ test.describe('File Upload', () => {
       page.locator('button[title="Copy one-click link"]'),
     ).toBeVisible();
     await expect(page.locator('button[title="Copy short link"]')).toBeVisible();
-  });
-
-  test('should upload file with custom password', async ({ page }) => {
-    await mockAPI.mockUploadFile(mockResponses.fileUploaded);
-
-    const customPassword = 'my-file-password-123';
-
-    // Upload file
-    const fileContent = testFiles.textFile.content;
-    await page.setInputFiles('input[type="file"]', {
-      name: testFiles.textFile.name,
-      mimeType: testFiles.textFile.type,
-      buffer: Buffer.from(fileContent),
-    });
-
-    // Uncheck generate key to enable custom password by clicking the label
-    await page.click('label:has-text("Entschlüsselungsschlüssel generieren")');
-
-    // Wait for password field to appear
-    await expect(
-      page.locator('input[placeholder="Gib dein Passwort ein..."]'),
-    ).toBeVisible();
-
-    // Enter custom password
-    await page.fill(
-      'input[placeholder="Gib dein Passwort ein..."]',
-      customPassword,
-    );
-
-    // Submit the form
-    await page.click('button[type="submit"]');
-
-    // Should redirect to result page
-    await expect(
-      page.locator('h2:has-text("Geheimnis sicher gespeichert")'),
-    ).toBeVisible();
-
-    // With custom password, should NOT show one-click link
-    await expect(
-      page.locator('button[title="Copy one-click link"]'),
-    ).not.toBeVisible();
-    await expect(page.locator('text=Ein-Klick-Link')).not.toBeVisible();
-
-    // Should show short link
-    await expect(page.locator('button[title="Copy short link"]')).toBeVisible();
-    await expect(
-      page.locator('div:has-text("Kurzlink")').first(),
-    ).toBeVisible();
-
-    // Should show the custom password in the decryption key section
-    const passwordCode = page
-      .locator('div:has-text("Entschlüsselungsschlüssel")')
-      .locator('..')
-      .locator('code')
-      .last();
-    await expect(passwordCode).toContainText(customPassword);
-
-    // Validate the request headers
-    const lastRequest = mockAPI.getLastRequest('/create/file');
-    expect(lastRequest).toBeDefined();
-    expect(lastRequest?.payload).toMatchObject({
-      expiration: 3600,
-      oneTime: true,
-    });
   });
 
   test('should handle different file types', async ({ page }) => {
@@ -451,7 +383,6 @@ test.describe('File Upload', () => {
   }) => {
     await mockAPI.mockUploadFile(mockResponses.fileUploaded);
 
-    const customPassword = 'test-file-password-789';
     const fileContent = testFiles.jsonFile.content;
 
     // Upload JSON file
@@ -469,21 +400,6 @@ test.describe('File Upload', () => {
       .locator('form input[type="checkbox"]')
       .nth(0)
       .uncheck({ force: true });
-
-    // Use custom password by unchecking the generate key checkbox
-    await page
-      .locator('form input[type="checkbox"]')
-      .nth(1)
-      .uncheck({ force: true });
-
-    // Wait for password field to appear
-    await expect(
-      page.locator('input[placeholder="Gib dein Passwort ein..."]'),
-    ).toBeVisible();
-    await page.fill(
-      'input[placeholder="Gib dein Passwort ein..."]',
-      customPassword,
-    );
 
     // Submit the form
     await page.click('button[type="submit"]');
@@ -506,19 +422,11 @@ test.describe('File Upload', () => {
       expect(lastRequest?.payload.oneTime).toBe(false);
     }
 
-    // Should show only short link with custom password
+    // The generated key is part of the one-click link
     await expect(
       page.locator('button[title="Copy one-click link"]'),
-    ).not.toBeVisible();
+    ).toBeVisible();
     await expect(page.locator('button[title="Copy short link"]')).toBeVisible();
-
-    // Should display the custom password
-    const passwordCode = page
-      .locator('div:has-text("Entschlüsselungsschlüssel")')
-      .locator('..')
-      .locator('code')
-      .last();
-    await expect(passwordCode).toContainText(customPassword);
 
     // URL should have streaming prefix
     const linkCode = page.locator('code').first();

@@ -58,3 +58,10 @@ it('leaves other creation errors alone', () => {
   expect(form.handleAccessDenied(500, 'access password required')).toBe(false);
   expect(revoke).not.toHaveBeenCalled();
 });
+
+it('always generates a random decryption key', () => {
+  const first = form.getPassword();
+  expect(first).toMatch(/^[A-Za-z0-9]{22,}$/);
+  expect(form.getPassword()).not.toBe(first);
+  expect(form.isCustomPassword()).toBe(false);
+});

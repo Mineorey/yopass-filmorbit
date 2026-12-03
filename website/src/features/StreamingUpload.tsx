@@ -41,10 +41,6 @@ export default function StreamingUpload() {
     setReadReceipt,
     oneTime,
     setOneTime,
-    generateKey,
-    setGenerateKey,
-    customPassword,
-    setCustomPassword,
     result,
     setResult,
     getPassword,
@@ -313,10 +309,6 @@ export default function StreamingUpload() {
           setValue={setValue}
           oneTime={oneTime}
           setOneTime={setOneTime}
-          generateKey={generateKey}
-          setGenerateKey={setGenerateKey}
-          customPassword={customPassword}
-          setCustomPassword={setCustomPassword}
           requireAuth={requireAuth}
           setRequireAuth={setRequireAuth}
           readReceipt={readReceipt}

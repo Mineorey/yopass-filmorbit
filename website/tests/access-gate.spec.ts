@@ -62,18 +62,9 @@ test.describe('Access gate', () => {
     ).toBeVisible();
     expect(posts).toEqual([{ password: 'falsch' }, { password: 'richtig' }]);
 
-    // The decryption password must not be autofilled with the saved
-    // access password.
-    await page
-      .getByRole('checkbox', { name: 'Entschlüsselungsschlüssel generieren' })
-      .uncheck();
-    await expect(page.locator('#customPassword')).toHaveAttribute(
-      'autocomplete',
-      'new-password',
-    );
-    await page
-      .getByRole('checkbox', { name: 'Entschlüsselungsschlüssel generieren' })
-      .check();
+    // The decryption key is always generated: there is no password field
+    // the saved access password could be autofilled into.
+    await expect(page.locator('input[type="password"]')).toHaveCount(0);
 
     await page.locator('#secret').fill('API-Schlüssel');
     await page.locator('button[type="submit"]').click();

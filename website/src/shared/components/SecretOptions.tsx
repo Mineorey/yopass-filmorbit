@@ -4,11 +4,11 @@ import type { UseFormRegister, UseFormSetValue } from 'react-hook-form';
 import { ExpirationSelector } from './ExpirationSelector';
 import { useConfig } from '@shared/hooks/useConfig';
 
+// FilmOrbit Safe: the decryption key is always generated, so the form has no
+// generate-key toggle and no custom password field.
 type SecretFormFields = {
   expiration: string;
   oneTime: boolean;
-  generateKey: boolean;
-  customPassword: string;
 };
 
 interface SecretOptionsProps<T extends SecretFormFields> {
@@ -16,10 +16,6 @@ interface SecretOptionsProps<T extends SecretFormFields> {
   setValue: UseFormSetValue<T>;
   oneTime: boolean;
   setOneTime: (value: boolean) => void;
-  generateKey: boolean;
-  setGenerateKey: (value: boolean) => void;
-  customPassword: string;
-  setCustomPassword: (value: string) => void;
   requireAuth: boolean;
   setRequireAuth: (value: boolean) => void;
   readReceipt?: boolean;
@@ -33,10 +29,6 @@ export function SecretOptions<T extends SecretFormFields>({
   setValue: setValueProp,
   oneTime,
   setOneTime,
-  generateKey,
-  setGenerateKey,
-  customPassword,
-  setCustomPassword,
   requireAuth,
   setRequireAuth,
   readReceipt,
@@ -84,24 +76,6 @@ export function SecretOptions<T extends SecretFormFields>({
             </p>
           </div>
         )}
-        <div>
-          <label className="cursor-pointer flex items-center space-x-3 p-2 rounded-field hover:bg-base-200 transition-colors">
-            <input
-              type="checkbox"
-              className="checkbox checkbox-primary"
-              aria-describedby={`${helpId}-generateKey`}
-              {...register('generateKey')}
-              checked={generateKey}
-              onChange={() => setGenerateKey(!generateKey)}
-            />
-            <span className="label-text font-medium">
-              {t('create.inputGenerateKeyLabel')}
-            </span>
-          </label>
-          <p id={`${helpId}-generateKey`} className={helpClass}>
-            {t('filmorbit.helpGenerateKey')}
-          </p>
-        </div>
         {config?.OIDC_ENABLED && (
           <label className="cursor-pointer flex items-center space-x-3 p-2 rounded-field hover:bg-base-200 transition-colors">
             <input
@@ -129,33 +103,6 @@ export function SecretOptions<T extends SecretFormFields>({
           </label>
         )}
       </div>
-
-      {!generateKey && (
-        <div className="mt-4">
-          <label className="label" htmlFor="customPassword">
-            <span className="label-text font-medium">
-              {t('create.inputCustomPasswordLabel')}
-            </span>
-          </label>
-          <input
-            id="customPassword"
-            type="password"
-            autoComplete="new-password"
-            aria-describedby={`${helpId}-customPassword`}
-            {...register('customPassword')}
-            className="input input-bordered w-full focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
-            value={customPassword}
-            onChange={e => setCustomPassword(e.target.value)}
-            placeholder={t('create.inputCustomPasswordPlaceholder')}
-          />
-          <p
-            id={`${helpId}-customPassword`}
-            className="mt-2 text-sm text-base-content/70"
-          >
-            {t('filmorbit.helpCustomPassword')}
-          </p>
-        </div>
-      )}
     </>
   );
 }

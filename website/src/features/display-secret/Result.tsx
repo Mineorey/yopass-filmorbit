@@ -88,11 +88,9 @@ function Result({
           {t('filmorbit.nextTitle')}
         </div>
         <p className="text-sm text-base-content/80">
-          {customPassword
-            ? t('filmorbit.nextCustomPassword')
-            : config.DISABLE_ONE_CLICK_LINK
-              ? t('filmorbit.nextSeparate')
-              : t('filmorbit.nextOneClick')}
+          {config.DISABLE_ONE_CLICK_LINK
+            ? t('filmorbit.nextSeparate')
+            : t('filmorbit.nextOneClick')}
         </p>
       </div>
       {oneTime && (

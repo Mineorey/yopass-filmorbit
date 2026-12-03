@@ -54,22 +54,6 @@ test('shortcut does not submit an empty secret', async ({ page }) => {
   expect(api.getRequestsByUrl('/secret')).toHaveLength(0);
 });
 
-test('shortcut works from the custom password field', async ({ page }) => {
-  const api = new MockAPI(page);
-  await api.mockCreateSecret(mockResponses.secretCreated);
-  await page.locator('#secret').fill('Secret with a custom password');
-  await page
-    .getByText('Entschlüsselungsschlüssel generieren', { exact: true })
-    .click();
-  await page.locator('#customPassword').fill('custom-key');
-  await page.locator('#customPassword').press('Control+Enter');
-  await expect(
-    page.getByRole('heading', { name: 'Geheimnis sicher gespeichert' }),
-  ).toBeVisible();
-  await expect(page.locator('code').last()).toHaveText('custom-key');
-  expect(api.getRequestsByUrl('/secret')).toHaveLength(1);
-});
-
 for (const eventOptions of [{ repeat: true }, { isComposing: true }]) {
   test(`ignores shortcut events with ${JSON.stringify(eventOptions)}`, async ({
     page,
