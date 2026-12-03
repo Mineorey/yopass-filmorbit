@@ -86,7 +86,7 @@ describe('date and time expiration', () => {
     expect(initialExpiration({ ...config, DEFAULT_EXPIRY: 7776000 }, now)).toBe(
       `at:${now + 7776000000}`,
     );
-    expect(initialExpiration(config, now)).toBe('3600');
+    expect(initialExpiration(config, now)).toBe('86400');
     expect(
       initialExpiration({ ...config, FORCE_EXPIRATION: 7776000 }, now),
     ).toBe('7776000');

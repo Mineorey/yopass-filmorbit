@@ -304,7 +304,7 @@
     "modeHintNoSize": "Text: passwords, API keys, credentials · File: e.g. a key file or certificate",
     "introText": "Enter the credentials you want to send us. They are encrypted in your browser before they are sent.",
     "introFile": "Choose the file you want to send us, e.g. a key file or certificate. It is encrypted in your browser before it is uploaded.",
-    "helpExpiration": "After this time the link stops working, even if nobody has opened it yet.",
+    "helpExpiration": "After this time the link stops working, even if nobody has opened it yet. Only choose 1 hour if we are in a meeting together right now.",
     "helpOneTime": "On: the secret is deleted right after it is first opened. Off: it can be opened several times until it expires.",
     "helpGenerateKey": "On (simplest): the key is generated automatically and is part of the link, so you only send one link. Off: you set your own password and send it separately from the link through another channel (e.g. link by email, password by phone or SMS). More secure, but more effort.",
     "helpCustomPassword": "We need this password to open the secret. Do not send it together with the link; use another channel, e.g. phone or SMS.",
