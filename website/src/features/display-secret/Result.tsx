@@ -40,7 +40,7 @@ function CopyButton({
   return (
     <button
       type="button"
-      className={`btn ${size === 'sm' ? 'btn-sm mt-1' : 'w-full sm:w-auto sm:mt-0.5'} font-medium transition-all duration-200 shrink-0 ${copied ? 'btn-success animate-copy-confirm' : 'btn-primary'}`}
+      className={`btn ${size === 'sm' ? 'btn-sm self-start sm:mt-1' : 'w-full sm:w-auto sm:mt-0.5'} font-medium transition-all duration-200 shrink-0 ${copied ? 'btn-success animate-copy-confirm' : 'btn-primary'}`}
       onClick={onClick}
       title={title}
       aria-label={label}
@@ -187,7 +187,7 @@ function Result({
                 <div className="mb-2 text-sm font-semibold text-base-content">
                   {step.label}
                 </div>
-                <div className="flex items-start gap-3">
+                <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-start sm:gap-3">
                   <CopyButton
                     copied={isCopied(step.key)}
                     onClick={() => copy(step.value, step.key)}
