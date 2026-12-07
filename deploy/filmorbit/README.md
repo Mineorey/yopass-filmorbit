@@ -74,7 +74,7 @@ nano .env
 - `ACCESS_PASSWORD=` – das Zugangspasswort für Kunden eintragen. Lang und zufällig,
   am besten nur Buchstaben, Ziffern und Bindestriche (kein `$`, keine Anführungszeichen,
   keine Leerzeichen). Ohne Passwort startet der Container absichtlich nicht.
-- Alles andere ist schon richtig gesetzt (`PUBLIC_URL`, Einmal-Links, 1 MB Dateigröße,
+- Alles andere ist schon richtig gesetzt (`PUBLIC_URL`, Einmal-Links, 1 Tag Ablaufzeit, 1 MB Dateigröße,
   Impressum und Datenschutz von filmorbit.de).
 - `TRUSTED_PROXIES` – **muss** zur Variante passen, sonst teilen sich alle Kunden ein
   gemeinsames Anfrage-Limit und sperren sich gegenseitig aus:
@@ -183,6 +183,8 @@ Image (GitHub Actions, Workflow „FilmOrbit Safe image“, Ergebnis unter
 docker compose pull
 docker compose up -d
 ```
+
+Bestehende Server: die Zeile `DEFAULT_EXPIRY=1d` (Standard-Ablaufzeit 1 Tag) in die `.env` eintragen, dann `docker compose up -d`.
 
 Offene Geheimnisse liegen nur im Arbeitsspeicher von memcached und gehen verloren,
 wenn memcached neu startet. Ein reines App-Update startet nur den `yopass`-Container

@@ -48,7 +48,7 @@ export function dateTimeExpiration(
 }
 
 export function initialExpiration(config: Config, now = Date.now()): string {
-  const seconds = config.FORCE_EXPIRATION ?? config.DEFAULT_EXPIRY ?? 3600;
+  const seconds = config.FORCE_EXPIRATION ?? config.DEFAULT_EXPIRY ?? 86400;
   if (
     config.ALLOW_CUSTOM_EXPIRATION &&
     config.FORCE_EXPIRATION === undefined &&

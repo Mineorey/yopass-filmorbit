@@ -17,8 +17,6 @@ vi.mock('react-i18next', () => ({
 type Fields = {
   expiration: string;
   oneTime: boolean;
-  generateKey: boolean;
-  customPassword: string;
 };
 
 let root: Root;
@@ -38,7 +36,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function render(generateKey = true) {
+async function render() {
   function noop() {}
   const register = ((name: string) => ({
     name,
@@ -53,10 +51,6 @@ async function render(generateKey = true) {
         setValue={noop as unknown as UseFormSetValue<Fields>}
         oneTime
         setOneTime={noop}
-        generateKey={generateKey}
-        setGenerateKey={noop}
-        customPassword=""
-        setCustomPassword={noop}
         requireAuth={false}
         setRequireAuth={noop}
         expiration="3600"
@@ -76,27 +70,28 @@ function checkbox(label: string) {
     .querySelector('input')!;
 }
 
-it('explains the expiry, one-time and generated key options', async () => {
+it('explains the expiry and one-time options', async () => {
   await render();
   expect(container.textContent).toContain('filmorbit.helpExpiration');
   expect(description(checkbox('create.inputOneTimeLabel'))).toBe(
     'filmorbit.helpOneTime',
   );
-  expect(description(checkbox('create.inputGenerateKeyLabel'))).toBe(
-    'filmorbit.helpGenerateKey',
-  );
-  expect(container.textContent).not.toContain('filmorbit.helpCustomPassword');
 });
 
-it('tells to send a custom password through another channel', async () => {
-  await render(false);
-  const input = container.querySelector('#customPassword')!;
-  expect(description(input)).toBe('filmorbit.helpCustomPassword');
+it('always generates the key: no key toggle and no custom password', async () => {
+  await render();
+  const labels = Array.from(container.querySelectorAll('label')).map(
+    label => label.textContent,
+  );
+  expect(labels).not.toContain('create.inputGenerateKeyLabel');
+  expect(container.querySelector('#customPassword')).toBeNull();
+  expect(container.querySelector('input[type="password"]')).toBeNull();
+  expect(container.textContent).not.toContain('create.inputCustomPassword');
 });
 
 it('omits the one-time explanation when one-time secrets are forced', async () => {
   state.config = { ...defaultConfig, FORCE_ONETIME_SECRETS: true };
   await render();
   expect(container.textContent).not.toContain('filmorbit.helpOneTime');
-  expect(container.textContent).toContain('filmorbit.helpGenerateKey');
+  expect(container.querySelectorAll('input[type="checkbox"]')).toHaveLength(0);
 });

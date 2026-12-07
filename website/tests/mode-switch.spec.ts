@@ -106,7 +106,9 @@ test.describe('Mode Switch', () => {
     await expect(
       page.locator('h2:has-text("Geheimnis sicher gespeichert")'),
     ).toBeVisible();
-    await expect(page.getByText('Und jetzt?')).toBeVisible();
+    await expect(
+      page.getByRole('heading', { name: 'Schick uns diesen Link' }),
+    ).toBeVisible();
     await expect(modeSwitch(page)).toHaveCount(0);
   });
 

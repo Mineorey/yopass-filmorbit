@@ -15,6 +15,7 @@ import { useConfig } from '@shared/hooks/useConfig';
 import { useSecretForm } from '@shared/hooks/useSecretForm';
 import { SecretOptions } from '@shared/components/SecretOptions';
 import { ShowModeSwitch } from '@features/ModeSwitch';
+import SafetyRules from '@features/SafetyRules';
 import Result from '@features/display-secret/Result';
 import { safeFilename } from '@shared/lib/safeFilename';
 
@@ -41,10 +42,6 @@ export default function StreamingUpload() {
     setReadReceipt,
     oneTime,
     setOneTime,
-    generateKey,
-    setGenerateKey,
-    customPassword,
-    setCustomPassword,
     result,
     setResult,
     getPassword,
@@ -228,6 +225,7 @@ export default function StreamingUpload() {
       <h2 className="text-3xl font-medium tracking-tight mb-4">
         {t('upload.title')}
       </h2>
+      <SafetyRules />
       <p className="mb-4 text-base-content/70">{t('filmorbit.introFile')}</p>
 
       {error && (
@@ -313,10 +311,6 @@ export default function StreamingUpload() {
           setValue={setValue}
           oneTime={oneTime}
           setOneTime={setOneTime}
-          generateKey={generateKey}
-          setGenerateKey={setGenerateKey}
-          customPassword={customPassword}
-          setCustomPassword={setCustomPassword}
           requireAuth={requireAuth}
           setRequireAuth={setRequireAuth}
           readReceipt={readReceipt}

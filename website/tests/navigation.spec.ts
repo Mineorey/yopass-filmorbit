@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { MockAPI } from './helpers/mock-api';
+import { mockResponses } from './helpers/test-data';
 
 test.describe('Navigation', () => {
   let mockAPI: MockAPI;
@@ -20,6 +21,32 @@ test.describe('Navigation', () => {
     await page.waitForLoadState('networkidle');
 
     // Should show the main features or create secret form
+    await expect(
+      page.locator('h2:has-text("Nachricht verschlüsseln")'),
+    ).toBeVisible();
+  });
+
+  test('logo leads back to an empty create page', async ({ page }) => {
+    // From the result page (same route as the form) ...
+    await mockAPI.mockCreateSecret(mockResponses.secretCreated);
+    await page.goto('/');
+    await page.fill('textarea#secret', 'geheim');
+    await page.click('button[type="submit"]');
+    await expect(
+      page.getByRole('heading', { name: 'Geheimnis sicher gespeichert' }),
+    ).toBeVisible();
+    const home = page.getByRole('link', { name: 'FilmOrbit Safe' });
+    await expect(home).toHaveAttribute('href', '/');
+    await home.click();
+    await expect(
+      page.locator('h2:has-text("Nachricht verschlüsseln")'),
+    ).toBeVisible();
+    await expect(page.locator('textarea#secret')).toHaveValue('');
+
+    // ... and from the upload page.
+    await page.goto('/#/upload');
+    await expect(page.locator('h2:has-text("Datei hochladen")')).toBeVisible();
+    await page.getByRole('link', { name: 'FilmOrbit Safe' }).click();
     await expect(
       page.locator('h2:has-text("Nachricht verschlüsseln")'),
     ).toBeVisible();

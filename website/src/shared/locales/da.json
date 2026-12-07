@@ -303,13 +303,21 @@
     "modeHintNoSize": "Text: passwords, API keys, credentials · File: e.g. a key file or certificate",
     "introText": "Enter the credentials you want to send us. They are encrypted in your browser before they are sent.",
     "introFile": "Choose the file you want to send us, e.g. a key file or certificate. It is encrypted in your browser before it is uploaded.",
-    "helpExpiration": "After this time the link stops working, even if nobody has opened it yet.",
+    "safetyTitle": "Before you start",
+    "safetyRuleData": "Enter only the credentials, not what they are for (no platform, web address or company).",
+    "safetyRulePurpose": "If we do not already know what they are for, tell us in the email with the link or briefly by phone.",
+    "safetyRuleRecipient": "Send the link only to us, never to group chats or anywhere public.",
+    "helpExpiration": "After this time the link stops working, even if nobody has opened it yet. Only choose 1 hour if we are in a meeting together right now.",
     "helpOneTime": "On: the secret is deleted right after it is first opened. Off: it can be opened several times until it expires.",
-    "helpGenerateKey": "On (simplest): the key is generated automatically and is part of the link, so you only send one link. Off: you set your own password and send it separately from the link through another channel (e.g. link by email, password by phone or SMS). More secure, but more effort.",
-    "helpCustomPassword": "We need this password to open the secret. Do not send it together with the link; use another channel, e.g. phone or SMS.",
-    "nextTitle": "What now?",
-    "nextOneClick": "Send us the one-click link, e.g. by email. That is all: the key is already part of the link.",
-    "nextSeparate": "Send us the short link and the decryption key separately through two different channels, e.g. the link by email and the key by phone or SMS.",
-    "nextCustomPassword": "Send us the short link, e.g. by email. Tell us your password separately through another channel, e.g. by phone or SMS."
+    "reminderText": "The link works only once, so do not open it yourself.",
+    "sendTitle": "Send us this link",
+    "sendText": "For example by email. That is all we need.",
+    "sendReassurance": "In most cases that is completely enough: the link works only once. If someone opened it before us, we would notice right away because it would no longer work for us.",
+    "separateTitle": "Even safer: send the short link and the key separately",
+    "separateOnlyTitle": "Send us the short link and the key separately",
+    "separateText": "Send us the short link and the key through two different channels, e.g. the link by email and the key by phone or WhatsApp. Anyone who has only one of them cannot read anything. Important: if both are in the same message, there is no benefit.",
+    "copyOneClick": "Copy link",
+    "copyShortLink": "Copy short link",
+    "copyKey": "Copy key"
   }
 }

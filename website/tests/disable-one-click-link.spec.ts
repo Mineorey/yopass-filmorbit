@@ -34,10 +34,39 @@ for (const disabled of [false, true]) {
           page.getByText('Ein-Klick-Link', { exact: true }),
         ).toHaveCount(0);
         await expect(page.locator('code')).toHaveCount(2);
+        await expect(
+          page.getByRole('heading', { name: 'Schick uns diesen Link' }),
+        ).toHaveCount(0);
+        await expect(
+          page.getByRole('heading', {
+            name: 'Schick uns Kurzlink und Schlüssel getrennt',
+          }),
+        ).toBeVisible();
       } else {
         await expect(combinedLink).toBeVisible();
         await expect(page.locator('code')).toHaveCount(3);
+        await expect(
+          page.getByRole('heading', { name: 'Schick uns diesen Link' }),
+        ).toBeVisible();
+        await expect(
+          page.getByRole('heading', {
+            name: 'Noch sicherer: Kurzlink und Schlüssel getrennt schicken',
+          }),
+        ).toBeVisible();
       }
+      // Short link and key are copied as one group of two numbered steps.
+      const separate = page.getByRole('region', {
+        name: disabled
+          ? 'Schick uns Kurzlink und Schlüssel getrennt'
+          : 'Noch sicherer: Kurzlink und Schlüssel getrennt schicken',
+      });
+      await expect(separate.locator('ol > li')).toHaveCount(2);
+      await expect(
+        separate.getByRole('button', { name: 'Kurzlink kopieren' }),
+      ).toBeVisible();
+      await expect(
+        separate.getByRole('button', { name: 'Schlüssel kopieren' }),
+      ).toBeVisible();
       await expect(
         page.locator('button[title="Copy short link"]'),
       ).toBeVisible();
