@@ -1,31 +1,36 @@
-import { readMessage, decrypt } from 'openpgp';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useParams } from 'react-router-dom';
 import {
   backendDomain,
   crossOriginCredentials,
+  isRecipientRefusal,
   isValidId,
 } from '@shared/lib/api';
-import { decryptionConfig } from '@shared/lib/crypto';
+import { DecryptionTimeoutError } from '@shared/lib/decryptInWorker';
 import { downloadUrl } from '@shared/lib/download';
 import { useConfig } from '@shared/hooks/useConfig';
 import AuthRequiredNotice from '@shared/components/AuthRequiredNotice';
+import NotRecipientNotice from '@shared/components/NotRecipientNotice';
 import DecryptingSpinner from '@shared/components/DecryptingSpinner';
 import { WarningIcon } from '@shared/components/icons';
 import EnterDecryptionKey from './EnterDecryptionKey';
 import ErrorPage from './ErrorPage';
 import FileDownloadedCard from './FileDownloadedCard';
+import { decryptFile } from './fileCrypto';
 import { safeFilename } from '@shared/lib/safeFilename';
 
 // Which phase of handleDecrypt failed decides the error screen: transport
 // problems get a retry page, OpenPGP failures the wrong-key flow.
-type DecryptFailure = 'download' | 'decrypt';
+type DecryptFailure = 'download' | 'decrypt' | 'timeout';
 
 export default function StreamingDecryptor({
   secretKey,
+  restricted = false,
 }: {
   secretKey: string;
+  // Whether the status check said so; an emailed code can open it then.
+  restricted?: boolean;
 }) {
   const { t } = useTranslation();
   const { OIDC_ENABLED } = useConfig();
@@ -35,6 +40,8 @@ export default function StreamingDecryptor({
   const [error, setError] = useState<DecryptFailure | null>(null);
   const [notFound, setNotFound] = useState(false);
   const [authRequired, setAuthRequired] = useState(false);
+  const [notRecipient, setNotRecipient] = useState(false);
+  const [refusedAsRestricted, setRefusedAsRestricted] = useState(false);
   const [done, setDone] = useState(false);
   const [filename, setFilename] = useState('download');
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
@@ -73,8 +80,16 @@ export default function StreamingDecryptor({
           ...crossOriginCredentials(OIDC_ENABLED),
         });
 
-        if (response.status === 401) {
-          setAuthRequired(true);
+        if (response.status === 401 || response.status === 403) {
+          // Says whether it is restricted when no status check did.
+          const body = await response.json().catch(() => null);
+          if (isRecipientRefusal(body)) setRefusedAsRestricted(true);
+          if (response.status === 401) {
+            setAuthRequired(true);
+          } else {
+            // Signed in, but restricted to someone else. Nothing was consumed.
+            setNotRecipient(true);
+          }
           return;
         }
 
@@ -116,32 +131,23 @@ export default function StreamingDecryptor({
         ciphertextRef.current = await new Response(trackedStream).blob();
       }
 
-      // Parse the streaming binary message — still the transport phase, since a
-      // truncated or malformed stream is not a wrong-password failure.
-      const message = await readMessage({
-        binaryMessage:
-          ciphertextRef.current.stream() as ReadableStream<Uint8Array>,
-        config: decryptionConfig,
-      });
-
-      // Only decrypt() failures are password-related; land those in wrong-key.
+      // Only decryption failures are password-related; land those in
+      // wrong-key. A truncated or malformed file is a transport problem.
       phase = 'decrypt';
-      const decrypted = await decrypt({
-        message,
-        passwords: pw,
-        format: 'binary',
-        config: decryptionConfig,
-      });
+      const decrypted = await decryptFile(ciphertextRef.current, pw).catch(
+        error => {
+          if (error.name === 'MalformedFileError') phase = 'download';
+          if (error instanceof DecryptionTimeoutError) phase = 'timeout';
+          throw error;
+        },
+      );
 
       // An explicit type prevents HTML sniffing when the blob URL opens in a tab.
-      const blob = await new Response(
-        decrypted.data as ReadableStream<Uint8Array>,
-        { headers: { 'Content-Type': 'application/octet-stream' } },
-      ).blob();
+      const blob = await new Response(decrypted.data as BodyInit, {
+        headers: { 'Content-Type': 'application/octet-stream' },
+      }).blob();
 
-      const resolvedFilename = safeFilename(
-        (decrypted as unknown as { filename?: string }).filename,
-      );
+      const resolvedFilename = safeFilename(decrypted.filename);
       setFilename(resolvedFilename);
 
       // Trigger download and keep blob URL for re-download
@@ -180,8 +186,30 @@ export default function StreamingDecryptor({
     return <DecryptingSpinner progress={progress} />;
   }
 
+  const code =
+    restricted || refusedAsRestricted
+      ? {
+          secretKey,
+          isFile: true,
+          onVerified: () => {
+            setAuthRequired(false);
+            setNotRecipient(false);
+            if (password) handleDecrypt(password);
+          },
+        }
+      : undefined;
+
   if (authRequired) {
-    return <AuthRequiredNotice />;
+    return (
+      <AuthRequiredNotice
+        restricted={restricted || refusedAsRestricted}
+        code={code}
+      />
+    );
+  }
+
+  if (notRecipient) {
+    return <NotRecipientNotice code={code} />;
   }
 
   if (notFound) {
@@ -208,11 +236,12 @@ export default function StreamingDecryptor({
     );
   }
 
-  if (error === 'decrypt' || (!done && !password)) {
+  if (error === 'decrypt' || error === 'timeout' || (!done && !password)) {
     return (
       <EnterDecryptionKey
         setPassword={handleDecrypt}
         errorMessage={error === 'decrypt'}
+        timedOut={error === 'timeout'}
       />
     );
   }

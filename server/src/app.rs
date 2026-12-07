@@ -6,11 +6,14 @@ use crate::db::Database;
 use crate::files::FileStore;
 use crate::handlers::{self, client_ip, cors_preflight, not_found_page};
 use crate::license::License;
+use crate::mail::Mailer;
 use crate::metrics::{Metrics, normalized_method};
+use crate::serve::HandlerSlots;
 use crate::util::redact_secret_id;
 use crate::webhook::WebhookNotifier;
 use axum::Router;
-use axum::extract::{MatchedPath, Request, State};
+use axum::extract::rejection::RawPathParamsRejection;
+use axum::extract::{MatchedPath, RawPathParams, Request, State};
 use axum::http::header::{self, HeaderValue};
 use axum::http::{HeaderName, Method, StatusCode};
 use axum::middleware::{Next, from_fn_with_state};
@@ -31,8 +34,8 @@ pub const REQUEST_KEY_PREFIX: &str = "request/";
 pub const UNLICENSED_MAX_FILE_SIZE: u64 = 1 << 20;
 pub const DEFAULT_MIN_EXPIRATION: i32 = 60;
 pub const DEFAULT_MAX_EXPIRATION: i32 = 90 * 86400;
-pub const DEFAULT_THEME_LIGHT: &str = "emerald";
-pub const DEFAULT_THEME_DARK: &str = "dim";
+pub const DEFAULT_THEME_LIGHT: &str = "light";
+pub const DEFAULT_THEME_DARK: &str = "dark";
 
 /// A trusted proxy address or CIDR block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,7 +98,13 @@ pub struct Settings {
     pub no_theme_switcher: bool,
     pub disable_secret_requests: bool,
     pub disable_read_receipts: bool,
+    /// Senders may restrict new secrets to one recipient (opt-in).
+    pub restricted_recipients: bool,
+    /// Emailed one-time codes for recipients the identity provider does not cover.
+    pub recipient_email_code: bool,
     pub allow_unverified_email: bool,
+    /// ID token claim that also counts as a verified address; empty for none.
+    pub verified_email_claim: String,
     pub require_auth: bool,
     /// Also gates viewing, deletion and management routes; implies `require_auth`.
     pub require_auth_all: bool,
@@ -144,7 +153,10 @@ impl Default for Settings {
             no_theme_switcher: false,
             disable_secret_requests: false,
             disable_read_receipts: false,
+            restricted_recipients: false,
+            recipient_email_code: false,
             allow_unverified_email: false,
+            verified_email_claim: String::new(),
             require_auth: false,
             require_auth_all: false,
             allowed_email_domains: Vec::new(),
@@ -178,8 +190,11 @@ pub struct App {
     pub license: License,
     pub audit_logger: Option<Arc<AuditLogger>>,
     pub webhooks: Option<WebhookNotifier>,
+    pub mail: Option<Mailer>,
     pub oidc: Option<Oidc>,
     pub sessions: Option<CookieCodec>,
+    /// Seals restricted secrets' recipients and viewers. Set with OIDC.
+    pub recipients: Option<CookieCodec>,
     pub metrics: Metrics,
     /// Handlers and post-delivery cleanup, awaited during shutdown.
     pub tasks: TaskTracker,
@@ -200,8 +215,10 @@ impl App {
             license: License::default(),
             audit_logger: None,
             webhooks: None,
+            mail: None,
             oidc: None,
             sessions: None,
+            recipients: None,
             metrics: Metrics::new(),
             tasks: TaskTracker::new(),
         }
@@ -220,6 +237,27 @@ impl App {
             .currently_valid()
             .then_some(self.webhooks.as_ref())
             .flatten()
+    }
+
+    /// Email notifications are a business feature and stop when the license expires.
+    pub fn mailer(&self) -> Option<&Mailer> {
+        self.license
+            .currently_valid()
+            .then_some(self.mail.as_ref())
+            .flatten()
+    }
+
+    /// The mailer for a notification now due on record `id`. The stored address
+    /// is already gone by then, so an instance that cannot send says so.
+    pub fn mailer_or_warn(&self, id: &str) -> Option<&Mailer> {
+        let mailer = self.mailer();
+        if mailer.is_none() {
+            tracing::warn!(
+                secret_id = redact_secret_id(id),
+                "mail: this instance cannot send mail (no SMTP server or license), not notifying"
+            );
+        }
+        mailer
     }
 
     /// Deliberately not gated on runtime license expiry: authentication is
@@ -246,6 +284,13 @@ impl App {
             && !self.settings.disable_secret_requests
     }
 
+    /// When a file transfer starting now must be over.
+    pub fn transfer_deadline(&self) -> Option<tokio::time::Instant> {
+        self.settings
+            .file_transfer_timeout
+            .map(|limit| tokio::time::Instant::now() + limit)
+    }
+
     /// Limits only a license permitted fall back when the license expires. A size
     /// of 0 means unlimited, which is one of them.
     pub fn effective_max_file_size(&self) -> u64 {
@@ -261,8 +306,23 @@ impl App {
 /// Runs the rest of the pipeline on its own task, so a client disconnect cannot
 /// cancel a handler between steps. Dropping a handler future halfway would leave
 /// a claim without its audit record, or an upload without its commit or cleanup.
+///
+/// The task holds a handler slot of its connection and of the listener (for
+/// `/health` and `/ready`, a listener probe slot alone) until it ends, because nothing else counts a handler whose request is gone. Waiting for the slot is
+/// still cancellable: a request dropped before its handler starts never runs it.
 async fn detach(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
-    match app.tasks.spawn(next.run(request)).await {
+    // Absent when the router is called without a connection, as the tests do.
+    let slots = request.extensions().get::<HandlerSlots>().cloned();
+    let probe = matches!(request.uri().path(), "/health" | "/ready");
+    let slot = match slots {
+        Some(slots) => Some(slots.acquire(probe).await),
+        None => None,
+    };
+    let handler = async move {
+        let _slot = slot;
+        next.run(request).await
+    };
+    match app.tasks.spawn(handler).await {
         Ok(response) => response,
         Err(error) => {
             tracing::error!(panicked = error.is_panic(), "request task failed");
@@ -280,15 +340,24 @@ fn route_template(request: &Request) -> String {
         .map_or_else(|| "/".to_owned(), |path| path.as_str().to_owned())
 }
 
-async fn access_log(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+async fn access_log(
+    State(app): State<Arc<App>>,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    request: Request,
+    next: Next,
+) -> Response {
     let template = route_template(&request);
     let host = client_ip(&app, request.headers(), request.extensions());
     let method = request.method().clone();
     let protocol = format!("{:?}", request.version());
-    let secret_id = template
-        .contains("{key}")
-        .then(|| request.uri().path().split('/').nth(2).map(redact_secret_id))
-        .flatten();
+    // The fingerprint is of the router's percent-decoded parameter, the key the
+    // handlers act on. The raw path has a different one for every `%XX` spelling.
+    let secret_id = params.ok().and_then(|params| {
+        params
+            .iter()
+            .find(|(name, _)| *name == "key")
+            .map(|(_, key)| redact_secret_id(key))
+    });
     let response = next.run(request).await;
     tracing::info!(
         host,
@@ -382,6 +451,7 @@ async fn cors(State(app): State<Arc<App>>, request: Request, next: Next) -> Resp
                 .and_then(|v| v.to_str().ok())
             && auth::normalize_origin(origin) != allowed
         {
+            handlers::audit_origin_denied(&app, request).await;
             return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
         }
         Some(allowed)
@@ -423,8 +493,8 @@ fn gated(
     event: &'static str,
     route: MethodRouter<Arc<App>>,
 ) -> MethodRouter<Arc<App>> {
-    // require_auth_all fails closed even without OIDC.
-    if app.settings.require_auth_all || (app.oidc_enabled() && app.settings.require_auth) {
+    // Fails closed even without OIDC: nobody can sign in, so only API tokens pass.
+    if app.settings.require_auth_all || app.settings.require_auth {
         route.route_layer(from_fn_with_state((app.clone(), event), auth::require_auth))
     } else {
         route
@@ -459,7 +529,22 @@ pub fn router(app: Arc<App>) -> Router {
     let receipt_headers = "Content-Type, X-Yopass-Receipt-Token";
     let request_headers = "Content-Type, X-Yopass-Request-Token";
     let request_methods = "GET, POST, PUT, DELETE, OPTIONS";
-    let stream_headers = "Content-Type, X-Yopass-Expiration, X-Yopass-OneTime, X-Yopass-RequireAuth, X-Yopass-Receipt";
+    macro_rules! base_stream_headers {
+        () => {
+            "Content-Type, X-Yopass-Expiration, X-Yopass-OneTime, X-Yopass-RequireAuth, X-Yopass-Receipt"
+        };
+    }
+    // Optional headers are only allowed where they can be used, so a server
+    // without the feature answers preflights as it always did.
+    let stream_headers = match (app.mail.is_some(), app.recipients.is_some()) {
+        (true, true) => concat!(
+            base_stream_headers!(),
+            ", X-Yopass-Recipient, X-Yopass-Notify, X-Yopass-Label"
+        ),
+        (true, false) => concat!(base_stream_headers!(), ", X-Yopass-Notify, X-Yopass-Label"),
+        (false, true) => concat!(base_stream_headers!(), ", X-Yopass-Recipient"),
+        (false, false) => base_stream_headers!(),
+    };
     let stream_methods = "POST, GET, DELETE, OPTIONS";
 
     let mut router: Router<Arc<App>> = Router::new()
@@ -554,6 +639,32 @@ pub fn router(app: Arc<App>) -> Router {
                 gated_all(&app, "request.key_rotated", put(r::rotate_request_key))
                     .merge(options(request_methods, request_headers)),
             );
+    }
+    // Not gated: the recipient has no account here. A verified code is what
+    // lets them through `--require-auth-all` afterwards.
+    if settings.recipient_email_code && app.recipients.is_some() {
+        use handlers::code as c;
+        let code_options = || options("POST, OPTIONS", "Content-Type");
+        router = router
+            .route(
+                "/secret/{key}/code",
+                post(c::request_secret_code).merge(code_options()),
+            )
+            .route(
+                "/secret/{key}/code/verify",
+                post(c::verify_secret_code).merge(code_options()),
+            );
+        if upload_enabled {
+            router = router
+                .route(
+                    "/file/{key}/code",
+                    post(c::request_file_code).merge(code_options()),
+                )
+                .route(
+                    "/file/{key}/code/verify",
+                    post(c::verify_file_code).merge(code_options()),
+                );
+        }
     }
     if app.oidc_enabled() {
         router = router

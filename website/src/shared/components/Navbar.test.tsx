@@ -6,10 +6,13 @@ import { defaultConfig, type Config } from '../lib/config';
 import { ThemeProvider } from '../theme/ThemeProvider';
 import Navbar from './Navbar';
 
-const state = vi.hoisted(() => ({ config: {} as Config }));
+const state = vi.hoisted(() => ({
+  config: {} as Config,
+  isAuthenticated: false,
+}));
 vi.mock('../hooks/useConfig', () => ({ useConfig: () => state.config }));
 vi.mock('../hooks/useAuth', () => ({
-  useAuth: () => ({ isAuthenticated: false }),
+  useAuth: () => ({ isAuthenticated: state.isAuthenticated }),
 }));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
@@ -22,6 +25,7 @@ let container: HTMLDivElement;
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   state.config = { ...defaultConfig };
+  state.isAuthenticated = false;
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
@@ -33,10 +37,10 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function render() {
+async function render(path = '/') {
   await act(async () => {
     root.render(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={[path]}>
         <ThemeProvider>
           <Navbar />
         </ThemeProvider>
@@ -84,4 +88,40 @@ it('has no upload link (the text/file switch sits above the card)', async () => 
   await render();
   expect(container.querySelector('a[href="#/upload"]')).toBeNull();
   expect(container.textContent).not.toContain('header.buttonUpload');
+});
+
+it('signs out with a credentialed fetch, not a form', async () => {
+  state.config.OIDC_ENABLED = true;
+  state.isAuthenticated = true;
+  const fetchMock = vi.fn().mockResolvedValue(new Response(null));
+  vi.stubGlobal('fetch', fetchMock);
+  await render();
+  expect(container.querySelector('form')).toBeNull();
+  await act(async () =>
+    container
+      .querySelector<HTMLButtonElement>('button[title="auth.logout"]')!
+      .click(),
+  );
+  expect(fetchMock).toHaveBeenCalledWith('/auth/logout', {
+    method: 'POST',
+    credentials: 'include',
+    redirect: 'manual',
+  });
+});
+
+it.each(['/s/key', '/f/key/password'])(
+  'drops navigation on a received secret (%s)',
+  async path => {
+    state.config.SECRET_REQUESTS = true;
+    await render(path);
+    expect(container.querySelector('a[href="/"]')).not.toBeNull();
+    expect(container.querySelector('a[href="#/upload"]')).toBeNull();
+    expect(container.querySelector('a[href="#/requests"]')).toBeNull();
+  },
+);
+
+it('keeps navigation on single-segment pages', async () => {
+  state.config.SECRET_REQUESTS = true;
+  await render('/upload');
+  expect(container.querySelector('a[href="#/requests"]')).not.toBeNull();
 });

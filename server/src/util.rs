@@ -2,7 +2,14 @@
 
 use base64::Engine;
 use sha2::{Digest, Sha256};
+use std::sync::{Mutex, MutexGuard};
 use subtle::ConstantTimeEq;
+
+/// Locks through poison: the data behind these locks stays valid when a holder
+/// panics, and one failed request must not fail every later one.
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
@@ -23,6 +30,24 @@ pub fn generate_id() -> String {
         n /= 62;
     }
     String::from_utf8_lossy(&id).into_owned()
+}
+
+/// The ID of a restricted secret: one character longer than [`generate_id`],
+/// so servers that predate restricted recipients, and would serve it to any
+/// signed-in user, cannot route it and answer 404.
+pub fn generate_restricted_id() -> String {
+    generate_id() + "r"
+}
+
+/// A uniformly random six-digit code, zero-padded.
+pub fn generate_code() -> String {
+    // Rejection keeps every code equally likely: 4_294_000_000 is a multiple of 10^6.
+    loop {
+        let n = u32::from_be_bytes(random_bytes());
+        if n < 4_294_000_000 {
+            return format!("{:06}", n % 1_000_000);
+        }
+    }
 }
 
 /// A random 128-bit value as lowercase hex, for OIDC state and session IDs.
@@ -85,11 +110,11 @@ pub fn redact_error(error: &impl std::fmt::Display, key: &str) -> String {
     message.replace(key, &redact_secret_id(key))
 }
 
-/// True for a lowercase UUID or a 22-character alphanumeric ID. Everything else
+/// True for a lowercase UUID or a 22- or 23-character (restricted) alphanumeric ID. Everything else
 /// is refused before it can reach a database key or a file path.
 pub fn is_valid_key(key: &str) -> bool {
     let bytes = key.as_bytes();
-    if bytes.len() == 22 {
+    if matches!(bytes.len(), 22 | 23) {
         return bytes.iter().all(u8::is_ascii_alphanumeric);
     }
     bytes.len() == 36
@@ -117,15 +142,36 @@ const AWS_LOG_TARGETS: [&str; 10] = [
 /// or at the general level when that is stricter, even when a broader target
 /// directive such as `aws=debug` would raise them. Naming one of its crates
 /// exactly opts that crate back in.
+///
+/// The Go server's level names work as general levels too, and an empty value
+/// means info as there. A filter with neither a level nor a `target=level`
+/// directive is refused, as the Go server refuses an unknown level.
 pub fn log_filter(level: &str) -> Option<tracing_subscriber::EnvFilter> {
     use tracing::level_filters::LevelFilter;
-    let mut filter = tracing_subscriber::EnvFilter::try_new(level).ok()?;
-    let directives: Vec<&str> = level.split(',').map(str::trim).collect();
+    let level = if level.is_empty() { "info" } else { level };
+    let directives: Vec<&str> = level
+        .split(',')
+        .map(str::trim)
+        .filter(|directive| !directive.is_empty())
+        // zap's other names. Nothing here logs above error.
+        .map(|directive| match directive.to_ascii_lowercase().as_str() {
+            "warning" => "warn",
+            "dpanic" | "panic" | "fatal" => "error",
+            _ => directive,
+        })
+        .collect();
+    // Rejoined: EnvFilter reads a level with a space around it as a target.
+    let mut filter = tracing_subscriber::EnvFilter::try_new(directives.join(",")).ok()?;
     // EnvFilter applies the last of repeated general levels.
     let general = directives
         .iter()
         .filter_map(|directive| directive.parse::<LevelFilter>().ok())
         .next_back();
+    // EnvFilter reads a bare word that is not a level as a target, so a
+    // misspelt level alone would turn every log line off.
+    if general.is_none() && !directives.iter().any(|d| d.contains(['=', '['])) {
+        return None;
+    }
     // Without a general level, EnvFilter shows nothing outside named targets.
     let cap = general.unwrap_or(LevelFilter::OFF).min(LevelFilter::INFO);
     for target in AWS_LOG_TARGETS {
@@ -247,6 +293,7 @@ pub fn format_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn debug_logging_keeps_the_aws_sdk_quiet() {
@@ -297,6 +344,49 @@ mod tests {
     }
 
     #[test]
+    fn go_level_names_work_and_unknown_levels_are_refused() {
+        use tracing::Level;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        // (filter, shows warnings, shows info); errors always show.
+        for (level, warn, info) in [
+            ("warning", true, false),
+            ("WARNING", true, false),
+            (" warn ", true, false),
+            ("debug, warning", true, false),
+            ("fatal", false, false),
+            ("panic", false, false),
+            ("dpanic", false, false),
+            ("", true, true),
+            ("yopass_server=debug", true, true),
+        ] {
+            let subscriber = tracing_subscriber::registry()
+                .with(log_filter(level).unwrap())
+                .with(tracing_subscriber::fmt::layer().with_writer(std::io::sink));
+            tracing::subscriber::with_default(subscriber, || {
+                assert!(
+                    tracing::enabled!(target: "yopass_server::app", Level::ERROR),
+                    "{level:?}"
+                );
+                assert_eq!(
+                    tracing::enabled!(target: "yopass_server::app", Level::WARN),
+                    warn,
+                    "{level:?}"
+                );
+                assert_eq!(
+                    tracing::enabled!(target: "yopass_server::app", Level::INFO),
+                    info,
+                    "{level:?}"
+                );
+            });
+        }
+        // Each would otherwise start the server with every log line off.
+        for level in ["verbose", "information", "yopass_server", " ", ","] {
+            assert!(log_filter(level).is_none(), "{level:?}");
+        }
+    }
+
+    #[test]
     fn stricter_levels_also_silence_the_aws_sdk() {
         use tracing_subscriber::layer::SubscriberExt;
 
@@ -340,13 +430,23 @@ mod tests {
             assert!(tracing::enabled!(target: "aws_sdk_s3::client", tracing::Level::DEBUG));
         });
     }
-    use proptest::prelude::*;
 
     #[test]
     fn generated_ids_match_the_route_pattern_and_are_unique() {
-        let ids: std::collections::HashSet<_> = (0..1000).map(|_| generate_id()).collect();
-        assert_eq!(ids.len(), 1000);
+        let ids: std::collections::HashSet<_> = (0..1000)
+            .flat_map(|_| [generate_id(), generate_restricted_id()])
+            .collect();
+        assert_eq!(ids.len(), 2000);
         assert!(ids.iter().all(|id| is_valid_key(id)));
+    }
+
+    #[test]
+    fn codes_are_six_digits() {
+        for _ in 0..1000 {
+            let code = generate_code();
+            assert_eq!(code.len(), 6, "{code}");
+            assert!(code.bytes().all(|b| b.is_ascii_digit()), "{code}");
+        }
     }
 
     #[test]

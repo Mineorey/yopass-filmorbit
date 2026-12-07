@@ -127,6 +127,7 @@ async fn claim_rejects_a_replaced_value() {
                         expiration: 60,
                         one_time: false,
                         require_auth: true,
+                        ..Secret::default()
                     }
                 };
             let calls = AtomicUsize::new(0);
@@ -284,6 +285,46 @@ async fn updates_are_atomic_under_contention() {
         let stored: u32 = db.status(&key).await.unwrap().message.parse().unwrap();
         assert_eq!(stored, applied, "{name}: a concurrent update was lost");
         assert!(applied > 0, "{name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn of_racing_creates_exactly_one_wins_and_nothing_is_overwritten() {
+    for (name, db) in backends() {
+        let key = generate_id();
+        let mut tasks = JoinSet::new();
+        for writer in 0..12 {
+            let (db, key) = (db.clone(), key.clone());
+            tasks.spawn(async move {
+                let value = Secret {
+                    message: writer.to_string(),
+                    expiration: 60,
+                    ..Secret::default()
+                };
+                db.create(&key, &value).await.unwrap().then_some(writer)
+            });
+        }
+        let mut winners = Vec::new();
+        while let Some(result) = tasks.join_next().await {
+            winners.extend(result.unwrap());
+        }
+        assert_eq!(winners.len(), 1, "{name}: {winners:?}");
+        let stored = db.status(&key).await.unwrap();
+        assert_eq!(stored.message, winners[0].to_string(), "{name}");
+        assert!(stored.expiration > 0, "{name}");
+        // A live value is never replaced; a deleted one may be created again.
+        let later = Secret {
+            message: "later".into(),
+            expiration: 60,
+            ..Secret::default()
+        };
+        assert!(!db.create(&key, &later).await.unwrap(), "{name}");
+        db.delete(&key).await.unwrap();
+        assert!(db.create(&key, &later).await.unwrap(), "{name}");
+        assert!(
+            db.create(&key, &Secret::default()).await.is_err(),
+            "{name}: no lifetime"
+        );
     }
 }
 
@@ -467,6 +508,37 @@ async fn lost_claim_reply_still_delivers_exactly_once() {
     }
 }
 
+/// The reply was lost together with every pooled connection, cut or left open
+/// and silent: the claim must still learn, on a new one, that it applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_claim_reply_and_pooled_connections_still_deliver() {
+    for fault in [FAULT_LOST_CONNECTIONS, FAULT_SILENT_CONNECTIONS] {
+        for (name, proxy, db) in lossy_backends(REDIS_EXEC, MEMCACHED_CAS).await {
+            let key = generate_id();
+            let original = secret("encrypted", true);
+            db.put(&key, &original).await.unwrap();
+            // At once, so each read leaves a connection of its own in the pool.
+            futures_util::future::join_all((0..8).map(|_| db.status(&key))).await;
+            proxy.fault.store(fault, Ordering::SeqCst);
+            assert_eq!(
+                db.get(&key)
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: applied claim lost: {e}")),
+                original
+            );
+            assert_eq!(
+                proxy.fault.load(Ordering::SeqCst),
+                FAULT_NONE,
+                "{name}: no reply was lost"
+            );
+            assert!(
+                matches!(db.get(&key).await, Err(DbError::NotFound)),
+                "{name}"
+            );
+        }
+    }
+}
+
 /// The claim never reached the backend: the secret must not be lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lost_claim_command_keeps_the_secret_retrievable() {
@@ -488,6 +560,118 @@ async fn lost_claim_command_keeps_the_secret_retrievable() {
             matches!(db.get(&key).await, Err(DbError::NotFound)),
             "{name}"
         );
+    }
+}
+
+/// A claim reported as failed must not apply later, when the CAS commands an
+/// outage held back reach Memcached after the claim gave up on them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn abandoned_memcached_claim_cannot_apply_later() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some(address) = memcached_addr() else {
+        return;
+    };
+    let proxy = LossyProxy::start(address.clone(), MEMCACHED_CAS).await;
+    let db = Memcached::new(&proxy.address);
+    let key = generate_id();
+    let original = secret("encrypted", true);
+    db.put(&key, &original).await.unwrap();
+    proxy.fault.store(FAULT_LATE_COMMAND, Ordering::SeqCst);
+    assert!(db.get(&key).await.is_err(), "claimed without Memcached");
+    proxy.fault.store(FAULT_NONE, Ordering::SeqCst);
+    let held = std::mem::take(&mut *proxy.late.lock().unwrap());
+    assert!(!held.is_empty(), "no claim was held back");
+    let mut late = tokio::net::TcpStream::connect(&address).await.unwrap();
+    for command in held {
+        late.write_all(&command).await.unwrap();
+        let mut reply = [0u8; 8];
+        late.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"EXISTS\r\n", "a late claim applied");
+    }
+    assert_eq!(db.get(&key).await.expect("secret lost"), original);
+}
+
+/// When every claim attempt and every check on it is lost, the claim fences the
+/// key and reads it once more: what is there then decides the outcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn memcached_claim_decides_after_the_fence() {
+    // As in the Memcached backend: each attempt is a CAS and a read to check on it.
+    const CLAIM_ATTEMPTS: usize = 3;
+    let Some(address) = memcached_addr() else {
+        return;
+    };
+    // "s " is in every `cas` and `gets`, and in the fence's `append` only for a key
+    // ending in "s".
+    let proxy = LossyProxy::start(address.clone(), b"s ").await;
+    let db = Memcached::new(&proxy.address);
+    let other: Arc<dyn Database> = Arc::new(Memcached::new(&address));
+    let original = secret("encrypted", true);
+    let new_key = || loop {
+        let key = generate_id();
+        if !key.ends_with(['s', 'S']) {
+            return key;
+        }
+    };
+    // Loses every claim command and check, except that the last CAS applies.
+    let lose_all = |last_cas: u8| {
+        let mut script = vec![FAULT_LOST_COMMAND; 2 * (CLAIM_ATTEMPTS - 1)];
+        script.extend([last_cas, FAULT_LOST_COMMAND]);
+        *proxy.script.lock().unwrap() = script.into();
+    };
+    // The read before the claim, every attempt, and the read after the fence: a claim
+    // that returned early, say after an attempt more than the script has, sends fewer.
+    let went_through_the_fence = |before: usize| {
+        assert!(
+            proxy.script.lock().unwrap().is_empty(),
+            "script not used up"
+        );
+        let sent = proxy.seen.load(Ordering::SeqCst) - before;
+        assert_eq!(
+            sent,
+            2 * CLAIM_ATTEMPTS + 2,
+            "the claim stopped before the fence"
+        );
+    };
+
+    // The last CAS applied: the fence keeps this caller's marker.
+    let key = new_key();
+    db.put(&key, &original).await.unwrap();
+    let before = proxy.seen.load(Ordering::SeqCst);
+    let claimed = db
+        .get_authorized(&key, &|_| {
+            lose_all(FAULT_LOST_REPLY);
+            Ok(())
+        })
+        .await;
+    assert_eq!(claimed.expect("applied claim lost"), original);
+    went_through_the_fence(before);
+    assert!(matches!(other.get(&key).await, Err(DbError::NotFound)));
+
+    // Deleted, or claimed by another caller, before any CAS arrived.
+    for claim in [false, true] {
+        let key = new_key();
+        db.put(&key, &original).await.unwrap();
+        let (other, k) = (other.clone(), key.clone());
+        let before = proxy.seen.load(Ordering::SeqCst);
+        let result = db
+            .get_authorized(&key, &|_| {
+                let (other, k) = (other.clone(), k.clone());
+                block_on(async move {
+                    if claim {
+                        assert_eq!(other.get(&k).await.unwrap().message, "encrypted");
+                    } else {
+                        assert!(other.delete(&k).await.unwrap());
+                    }
+                });
+                lose_all(FAULT_LOST_COMMAND);
+                Ok(())
+            })
+            .await;
+        assert!(
+            matches!(result, Err(DbError::NotFound)),
+            "claim {claim}: {result:?}"
+        );
+        went_through_the_fence(before);
     }
 }
 

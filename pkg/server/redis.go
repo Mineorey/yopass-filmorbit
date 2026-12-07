@@ -104,7 +104,7 @@ func (r *Redis) readAuthorized(key string, authorize func(yopass.Secret) error, 
 		var deleted *redis.IntCmd
 		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 			deleted = pipe.Del(ctx, key)
-			pipe.Set(ctx, "claim:"+key, claimID, claimRecordTTL*time.Second)
+			pipe.Set(ctx, claimKey(key), claimID, claimRecordTTL*time.Second)
 			return nil
 		})
 		if err != nil {
@@ -119,7 +119,16 @@ func (r *Redis) readAuthorized(key string, authorize func(yopass.Secret) error, 
 		err = ErrKeyNotFound
 	}
 	if err != nil && err != ErrKeyNotFound && claimID != "" {
-		if owner, readErr := r.client.Get(ctx, "claim:"+key).Result(); readErr == nil && owner == claimID {
+		client := r.client
+		var reply redis.Error
+		if !errors.As(err, &reply) {
+			// What broke the claim's connection has usually broken the idle
+			// ones too, and go-redis spends its retries on those before it
+			// dials. Settle on a client with an empty pool instead.
+			client = redis.NewClient(r.client.Options())
+			defer func() { _ = client.Close() }()
+		}
+		if owner, readErr := client.Get(ctx, claimKey(key)).Result(); readErr == nil && owner == claimID {
 			err = nil
 		}
 	}
@@ -127,6 +136,12 @@ func (r *Redis) readAuthorized(key string, authorize func(yopass.Secret) error, 
 		return yopass.Secret{}, err
 	}
 	return secret, nil
+}
+
+// claimKey hash-tags the secret's key so the claim transaction stays in one
+// cluster slot; cluster-mode endpoints reject it with CROSSSLOT otherwise.
+func claimKey(key string) string {
+	return "claim:{" + key + "}"
 }
 
 // Put key to Redis

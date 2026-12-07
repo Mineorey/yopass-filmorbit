@@ -3,11 +3,12 @@ import { useForm, useWatch } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
 import { encrypt, createMessage } from 'openpgp';
 import { getEncryptionConfig } from '@shared/lib/crypto';
-import { uploadStreamingFile } from '@shared/lib/api';
+import { errorKey, uploadStreamingFile } from '@shared/lib/api';
 import { saveNewReceipt } from '@shared/lib/receiptStore';
 import { parseSize } from '@shared/lib/parseSize';
 import {
   expirationForSubmission,
+  deletionTime,
   initialExpiration,
   validExpiration,
 } from '@shared/lib/expiration';
@@ -16,8 +17,8 @@ import { useSecretForm } from '@shared/hooks/useSecretForm';
 import { SecretOptions } from '@shared/components/SecretOptions';
 import { ShowModeSwitch } from '@features/ModeSwitch';
 import SafetyRules from '@features/SafetyRules';
+import { FileDropzone } from '@shared/components/FileDropzone';
 import Result from '@features/display-secret/Result';
-import { safeFilename } from '@shared/lib/safeFilename';
 
 type FormValues = {
   expiration: string;
@@ -30,9 +31,9 @@ export default function StreamingUpload() {
   const { t } = useTranslation();
   const config = useConfig();
   const [file, setFile] = useState<File | null>(null);
-  const [dragActive, setDragActive] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [progress, setProgress] = useState<number | null>(null);
+  const uploading = progress !== null;
 
   const [requireAuth, setRequireAuth] = useState(false);
   const [receiptToken, setReceiptToken] = useState<string | undefined>();
@@ -40,6 +41,7 @@ export default function StreamingUpload() {
   const {
     readReceipt,
     setReadReceipt,
+    emailNotify,
     oneTime,
     setOneTime,
     result,
@@ -47,6 +49,7 @@ export default function StreamingUpload() {
     getPassword,
     isCustomPassword,
     handleAccessDenied,
+    recipient,
   } = useSecretForm();
 
   const { register, handleSubmit, setValue, control } = useForm<FormValues>({
@@ -60,14 +63,6 @@ export default function StreamingUpload() {
 
   const expiration = useWatch({ control, name: 'expiration' });
 
-  function handleDragOver(e: React.DragEvent<HTMLDivElement>) {
-    e.preventDefault();
-    setDragActive(true);
-  }
-  function handleDragLeave(e: React.DragEvent<HTMLDivElement>) {
-    e.preventDefault();
-    setDragActive(false);
-  }
   function validateFile(f: File): boolean {
     const maxBytes = parseSize(config?.MAX_FILE_SIZE ?? '');
     if (maxBytes > 0 && f.size > maxBytes) {
@@ -80,13 +75,6 @@ export default function StreamingUpload() {
     setError(null);
     setFile(f);
     return true;
-  }
-
-  function handleDrop(e: React.DragEvent<HTMLDivElement>) {
-    e.preventDefault();
-    setDragActive(false);
-    const f = e.dataTransfer.files?.[0];
-    if (f) validateFile(f);
   }
 
   async function onSubmit(form: FormValues) {
@@ -161,23 +149,28 @@ export default function StreamingUpload() {
             max: config.MAX_EXPIRATION + 's',
           }),
         );
+      // Taken before the request so a slow upload does not shift it.
+      const expiresAt = deletionTime(ttl);
 
-      const {
-        data: res,
-        status,
-        message: apiError,
-      } = await uploadStreamingFile({
+      const uploaded = await uploadStreamingFile({
         body: encryptedBlob,
         expiration: ttl,
         oneTime: config?.FORCE_ONETIME_SECRETS || oneTime,
-        requireAuth,
+        requireAuth: requireAuth || !!recipient.address,
+        recipient: recipient.address || undefined,
         receipt: config?.READ_RECEIPTS && readReceipt,
+        notify: emailNotify.enabled,
+        label: emailNotify.label.trim(),
         oidcEnabled: config.OIDC_ENABLED,
       });
+      const { data: res, status } = uploaded;
 
-      if (handleAccessDenied(status, apiError)) return;
+      if (handleAccessDenied(status, uploaded.message)) return;
       if (status !== 200 || !res) {
-        setError(apiError ?? t('upload.errorFailedToRead'));
+        const key = errorKey(uploaded);
+        setError(
+          key ? t(key) : (uploaded.message ?? t('upload.errorFailedToRead')),
+        );
         setProgress(null);
         return;
       }
@@ -199,6 +192,7 @@ export default function StreamingUpload() {
         password: pw,
         uuid: res.message,
         customPassword: isCustomPassword(),
+        expiresAt,
       });
     } catch (err) {
       setError((err as Error).message);
@@ -213,6 +207,7 @@ export default function StreamingUpload() {
         uuid={result.uuid}
         prefix="f"
         customPassword={result.customPassword}
+        expiresAt={result.expiresAt}
         oneTime={config?.FORCE_ONETIME_SECRETS || oneTime}
         receiptToken={receiptToken}
       />
@@ -238,72 +233,19 @@ export default function StreamingUpload() {
       )}
 
       <form onSubmit={handleSubmit(onSubmit)}>
-        <div
-          className={`border-2 border-dashed rounded-xl p-8 mb-6 text-center transition-colors ${
-            dragActive
-              ? 'border-primary bg-base-200'
-              : 'border-base-300 bg-base-100'
-          }`}
-          onDragOver={handleDragOver}
-          onDragLeave={handleDragLeave}
-          onDrop={handleDrop}
-        >
-          <input
-            type="file"
-            className="hidden"
+        <div className="mb-6">
+          <FileDropzone
             id="stream-file-input"
-            onChange={e => {
-              const f = e.target.files?.[0];
-              if (f) validateFile(f);
+            file={file}
+            onSelect={validateFile}
+            onRemove={() => {
+              setFile(null);
+              setError(null);
             }}
+            maxFileSize={config?.MAX_FILE_SIZE}
+            progress={progress}
           />
-          <label htmlFor="stream-file-input" className="cursor-pointer block">
-            <div className="flex flex-col items-center">
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                fill="none"
-                viewBox="0 0 24 24"
-                strokeWidth={1.5}
-                stroke="currentColor"
-                className="w-14 h-14 text-base-content/60"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  d="M9 8.25H7.5a2.25 2.25 0 0 0-2.25 2.25v9a2.25 2.25 0 0 0 2.25 2.25h9a2.25 2.25 0 0 0 2.25-2.25v-9a2.25 2.25 0 0 0-2.25-2.25H15m0-3-3-3m0 0-3 3m3-3V15"
-                />
-              </svg>
-              <div className="mt-2 font-semibold">
-                {file ? (
-                  <bdi dir="ltr">{safeFilename(file.name)}</bdi>
-                ) : (
-                  t('upload.dragDropText')
-                )}
-              </div>
-              {config?.MAX_FILE_SIZE && (
-                <div className="text-sm text-base-content/60">
-                  {t('upload.maxFileSize', {
-                    size: config.MAX_FILE_SIZE,
-                  })}
-                </div>
-              )}
-            </div>
-          </label>
         </div>
-
-        {progress !== null && (
-          <div className="mb-6">
-            <div className="flex justify-between text-sm mb-1">
-              <span>{t('upload.encrypting')}</span>
-              <span>{progress}%</span>
-            </div>
-            <progress
-              className="progress progress-primary w-full"
-              value={progress}
-              max="100"
-            />
-          </div>
-        )}
 
         <SecretOptions
           expiration={expiration}
@@ -315,6 +257,8 @@ export default function StreamingUpload() {
           setRequireAuth={setRequireAuth}
           readReceipt={readReceipt}
           setReadReceipt={setReadReceipt}
+          emailNotify={emailNotify}
+          recipient={recipient}
           expirationLabel={t('upload.expirationLegendFile')}
         />
 
@@ -322,7 +266,7 @@ export default function StreamingUpload() {
           <button
             className="btn btn-primary w-full h-12 text-base font-semibold transition-all duration-200"
             type="submit"
-            disabled={!file || progress !== null}
+            disabled={!file || uploading}
           >
             <svg
               xmlns="http://www.w3.org/2000/svg"

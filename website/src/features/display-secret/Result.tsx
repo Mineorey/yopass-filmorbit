@@ -17,6 +17,9 @@ interface ResultProps {
   prefix: string;
   customPassword: boolean;
   oneTime: boolean;
+  // Epoch seconds at which the secret is deleted. Passed by upstream's create
+  // forms; the FilmOrbit result page does not show it.
+  expiresAt?: number;
   receiptToken?: string;
 }
 

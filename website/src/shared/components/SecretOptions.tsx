@@ -3,6 +3,10 @@ import { useTranslation } from 'react-i18next';
 import type { UseFormRegister, UseFormSetValue } from 'react-hook-form';
 import { ExpirationSelector } from './ExpirationSelector';
 import { useConfig } from '@shared/hooks/useConfig';
+import type {
+  EmailNotifyState,
+  RecipientState,
+} from '@shared/hooks/useSecretForm';
 
 // FilmOrbit Safe: the decryption key is always generated, so the form has no
 // generate-key toggle and no custom password field.
@@ -20,6 +24,8 @@ interface SecretOptionsProps<T extends SecretFormFields> {
   setRequireAuth: (value: boolean) => void;
   readReceipt?: boolean;
   setReadReceipt?: (value: boolean) => void;
+  emailNotify?: EmailNotifyState;
+  recipient?: RecipientState;
   expirationLabel?: string;
   expiration: string;
 }
@@ -33,6 +39,8 @@ export function SecretOptions<T extends SecretFormFields>({
   setRequireAuth,
   readReceipt,
   setReadReceipt,
+  emailNotify,
+  recipient,
   expirationLabel,
   expiration,
 }: SecretOptionsProps<T>) {
@@ -43,6 +51,8 @@ export function SecretOptions<T extends SecretFormFields>({
   // FilmOrbit Safe: ids for the short explanations under each option.
   const helpId = useId();
   const helpClass = 'ps-11 pe-2 -mt-1 text-sm text-base-content/70';
+  // A recipient implies sign-in, so it replaces the "require sign-in" toggle.
+  const restricted = !!recipient?.address;
 
   return (
     <>
@@ -76,7 +86,7 @@ export function SecretOptions<T extends SecretFormFields>({
             </p>
           </div>
         )}
-        {config?.OIDC_ENABLED && (
+        {config?.OIDC_ENABLED && !restricted && (
           <label className="cursor-pointer flex items-center space-x-3 p-2 rounded-field hover:bg-base-200 transition-colors">
             <input
               type="checkbox"
@@ -102,7 +112,66 @@ export function SecretOptions<T extends SecretFormFields>({
             </span>
           </label>
         )}
+        {emailNotify?.available && (
+          <label className="cursor-pointer flex items-center space-x-3 p-2 rounded-field hover:bg-base-200 transition-colors">
+            <input
+              type="checkbox"
+              className="checkbox checkbox-primary"
+              checked={emailNotify.enabled}
+              onChange={() => emailNotify.setEnabled(!emailNotify.enabled)}
+            />
+            <span className="label-text font-medium">
+              {t('create.inputEmailNotifyLabel')}
+            </span>
+          </label>
+        )}
       </div>
+
+      {recipient?.available && (
+        <div className="mt-4">
+          <label className="label" htmlFor="recipient">
+            <span className="label-text font-medium">
+              {t('create.inputRecipientLabel')}
+            </span>
+          </label>
+          <input
+            id="recipient"
+            type="email"
+            autoComplete="off"
+            className="input input-bordered w-full focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
+            value={recipient.value}
+            onChange={e => recipient.setValue(e.target.value)}
+            aria-describedby="recipientHint"
+          />
+          <p id="recipientHint" className="text-xs text-base-content/60 mt-2">
+            {config.RECIPIENT_EMAIL_CODE
+              ? t('create.inputRecipientHintCode')
+              : t('create.inputRecipientHint')}
+          </p>
+        </div>
+      )}
+
+      {emailNotify?.enabled && (
+        <div className="mt-4">
+          <label className="label" htmlFor="emailLabel">
+            <span className="label-text font-medium">
+              {t('create.inputEmailLabelLabel')}
+            </span>
+          </label>
+          <input
+            id="emailLabel"
+            type="text"
+            maxLength={100}
+            className="input input-bordered w-full focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
+            value={emailNotify.label}
+            onChange={e => emailNotify.setLabel(e.target.value)}
+            aria-describedby="emailLabelHint"
+          />
+          <p id="emailLabelHint" className="text-xs text-base-content/60 mt-2">
+            {t('create.inputEmailLabelHint')}
+          </p>
+        </div>
+      )}
     </>
   );
 }

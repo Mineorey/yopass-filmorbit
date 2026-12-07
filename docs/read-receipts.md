@@ -47,7 +47,7 @@ A receipt expires together with its secret whatever its state: a `404` after cre
 - **No secret content, ever.** The receipt stores only state and timestamps. It is kept under a namespaced database key that cannot be reached through the `/secret/{key}` endpoints.
 - **Receipt token.** Checking a receipt requires a token returned once at creation time. The server stores only its SHA-256 hash and compares in constant time. The secret ID alone reveals nothing.
 - **Local persistence is metadata-only.** The browser's Receipts page stores the receipt token, secret ID, and timestamps in `localStorage` — the secret link and decryption key are never persisted.
-- **No recipient tracking.** The receipt records *that* and *when* the secret was opened — not who opened it or from where. (With [audit logging](audit-logging) enabled, the server operator separately records client IPs for all secret access.)
+- **No recipient tracking.** The receipt records *that* and *when* the secret was opened — not who opened it or from where. The exception is a [restricted secret](restricted-recipients), whose receipt names the verified address that first opened it. (With [audit logging](audit-logging) enabled, the server operator separately records client IPs for all secret access.)
 - **Prefetch-safe.** The "this secret can only be viewed once" warning page does not mark the receipt as viewed; only actual retrieval of the secret content does.
 - **Split deployments.** Receipt status checking and viewed-marking work on [read-only](read-only-mode) replicas too, even without a license on the replica — the receipt is created on the licensed write instance.
 - **Audit trail.** Receipt checks are recorded as `secret.receipt_checked` events, including denied attempts with a wrong token.
@@ -67,6 +67,15 @@ yopass-server --license-key "your-license-key"
 | `--disable-read-receipts` | `DISABLE_READ_RECEIPTS` | `false` | Turn the feature off even with a valid license |
 
 The frontend discovers the feature through the `READ_RECEIPTS` field of the `/config` endpoint. Creating a secret with `"receipt": true` on a server without the feature returns `400`.
+
+### Use a database that does not evict
+
+A receipt is a separate database record. If the database evicts it before the secret is opened, the retrieval goes unrecorded: the receipt returns `404` early, as if it had expired, while the secret stays readable. Memory pressure can cause this, and so can anyone able to create enough secrets to fill the database.
+
+- **Memcached** evicts under memory pressure by default. Don't rely on receipts with it unless it runs with `-M` (`--disable-evictions`). A full cache then refuses new items instead, so creating secrets fails until space frees up.
+- **Redis** is safe with its default `maxmemory-policy noeviction`. With `maxmemory` set and a `volatile-*` or `allkeys-*` policy, receipts can be evicted, since every Yopass record has a TTL. Many managed Redis services (for example ElastiCache and Azure Cache for Redis) default to `volatile-lru`; set `noeviction` there.
+
+If you need a record of every retrieval regardless of the database, use [webhooks](webhooks) or [audit logging](audit-logging).
 
 ---
 
@@ -138,6 +147,8 @@ After it is opened:
   "expires_at": 1765465601
 }
 ```
+
+A [restricted secret](restricted-recipients) also reports `viewer_email` and `access_method` (`oidc` or `email_code`) once opened.
 
 A wrong or missing token, a receipt that never existed and a receipt that has expired all return the same `404`, so the secret ID alone does not reveal whether a receipt exists. The receipt can be checked any number of times until it expires.
 

@@ -3,8 +3,8 @@
 //! This is input hygiene, not a security boundary: armor says nothing about
 //! whether a payload is really encrypted, only the client can guarantee that.
 //! Nothing here verifies a signature or does public-key arithmetic, because
-//! attacker-chosen parameters can make those take minutes. Responders' clients
-//! verify keys before encrypting.
+//! attacker-chosen parameters can make those take minutes. The responder's web
+//! client accepts only Curve25519 keys.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -71,6 +71,15 @@ fn decode(content: &str) -> Option<(&str, Vec<u8>)> {
 /// True for a well-formed armored PGP message with a non-empty payload.
 pub fn is_pgp_encrypted(content: &str) -> bool {
     matches!(decode(content), Some((MESSAGE, body)) if !body.is_empty())
+}
+
+/// Like [`is_pgp_encrypted`], and the armor's opening line starts the value:
+/// the parser skips text before it, which would otherwise be stored as plain
+/// text.
+pub fn is_bare_pgp_message(content: &str) -> bool {
+    let first = content.split('\n').next().unwrap_or_default();
+    first.trim_end_matches('\r') == format!("-----BEGIN {MESSAGE}-----")
+        && is_pgp_encrypted(content)
 }
 
 /// True when `tag_byte` starts an encrypted message: a PKESK or SKESK packet.

@@ -202,6 +202,10 @@ export default function App() {
                       />
                       <Route path="/r/:key" element={<ProvideSecret />} />
                       <Route path="/r/:key/:fp" element={<ProvideSecret />} />
+                      <Route
+                        path="/r/:key/:fp/:labelKey"
+                        element={<ProvideSecret />}
+                      />
                     </>
                   )}
                   {READ_RECEIPTS && (
@@ -229,6 +233,7 @@ export default function App() {
             secret={revealed.secret}
             file={revealed.file}
             undecrypted={revealed.undecrypted}
+            timedOut={revealed.timedOut}
             copied={secret.isCopied(revealed.id)}
             onCopy={() => secret.copy(revealed.secret ?? '', revealed.id)}
             onDownload={() => {
