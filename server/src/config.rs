@@ -1,14 +1,16 @@
 //! Command line flags and environment variables. Names match the Go server, so an
-//! existing deployment's settings carry over. Features yopass-next does not have
+//! existing deployment's settings carry over. Features this server does not have
 //! yet fail startup rather than being silently ignored.
 
 use crate::app::{
-    DEFAULT_THEME_DARK, DEFAULT_THEME_LIGHT, Settings, TrustedProxy, UNLICENSED_MAX_FILE_SIZE,
+    DEFAULT_MAX_EXPIRATION, DEFAULT_MIN_EXPIRATION, DEFAULT_THEME_DARK, DEFAULT_THEME_LIGHT,
+    Settings, TrustedProxy, UNLICENSED_MAX_FILE_SIZE,
 };
 use crate::auth::parse_api_tokens;
 use crate::db::memcached::memcached_expiration;
 use crate::handlers::request::MAX_NOTE_LENGTH_CAP;
 use crate::license::License;
+use crate::mail::{SmtpTls, is_valid_sender};
 use crate::util::{
     is_preset_expiration, now_unix, parse_expiration_duration, parse_size, preset_expiration,
 };
@@ -60,7 +62,7 @@ fn parse_timeout(value: &str) -> Result<Duration, String> {
 #[derive(Parser, Clone)]
 #[command(
     name = "yopass-server",
-    about = "Yopass server (yopass-next alpha)",
+    about = "Yopass server",
     disable_version_flag = true
 )]
 pub struct Config {
@@ -88,7 +90,7 @@ pub struct Config {
     /// Metrics server listen port
     #[arg(long, env = "METRICS_PORT", default_value_t = -1, allow_negative_numbers = true)]
     pub metrics_port: i32,
-    /// Maximum duration for non-file request reads, with a unit (0 disables)
+    /// Maximum duration for non-file request reads and response writes, with a unit (0 disables)
     #[arg(long, env = "REQUEST_TIMEOUT", default_value = "30s", value_parser = parse_timeout)]
     pub request_timeout: Duration,
     /// Maximum duration for file transfers, with a unit (0 uses request-timeout)
@@ -133,7 +135,7 @@ pub struct Config {
     /// Display information that the secret might be one time use
     #[arg(long, env = "PREFETCH_SECRET", default_value = "true", default_missing_value = "true", num_args = 0..=1, require_equals = true, value_parser = parse_bool)]
     pub prefetch_secret: bool,
-    /// Disable features
+    /// Hide the help page and its navigation link
     #[arg(long, env = "DISABLE_FEATURES", default_value = "false", default_missing_value = "true", num_args = 0..=1, require_equals = true, value_parser = parse_bool)]
     pub disable_features: bool,
     /// Hide the combined one-click link in the UI
@@ -249,6 +251,9 @@ pub struct Config {
     /// Require email_verified=true for OIDC logins
     #[arg(long, env = "OIDC_REQUIRE_VERIFIED_EMAIL", default_value = "true", default_missing_value = "true", num_args = 0..=1, require_equals = true, value_parser = parse_bool)]
     pub oidc_require_verified_email: bool,
+    /// ID token claim that also proves a verified email, for providers without email_verified (Microsoft Entra ID: xms_edov)
+    #[arg(long, env = "OIDC_VERIFIED_EMAIL_CLAIM", default_value = "")]
+    pub oidc_verified_email_claim: String,
     /// 64-byte hex-encoded session key for multi-instance deployments
     #[arg(
         long,
@@ -275,7 +280,7 @@ pub struct Config {
     /// Disable the secret request feature
     #[arg(long, env = "DISABLE_SECRET_REQUESTS", default_value = "false", default_missing_value = "true", num_args = 0..=1, require_equals = true, value_parser = parse_bool)]
     pub disable_secret_requests: bool,
-    /// Max characters in the optional, unencrypted note on a secret request
+    /// Max characters in the optional note on a secret request
     #[arg(long, env = "MAX_REQUEST_NOTE_LENGTH", default_value_t = 1000)]
     pub max_request_note_length: usize,
     /// URL receiving webhook notifications; requires a valid license
@@ -289,9 +294,38 @@ pub struct Config {
         hide_env_values = true
     )]
     pub webhook_secret: String,
+    /// SMTP server for email notifications; requires a valid license and OIDC
+    #[arg(long, env = "SMTP_HOST", default_value = "")]
+    pub smtp_host: String,
+    /// SMTP port (default 587 for starttls, 465 for implicit, 25 for none)
+    #[arg(long, env = "SMTP_PORT")]
+    pub smtp_port: Option<u16>,
+    /// SMTP username
+    #[arg(long, env = "SMTP_USER", default_value = "")]
+    pub smtp_user: String,
+    /// SMTP password
+    #[arg(
+        long,
+        env = "SMTP_PASSWORD",
+        default_value = "",
+        hide_env_values = true
+    )]
+    pub smtp_password: String,
+    /// Sender address of email notifications
+    #[arg(long, env = "SMTP_FROM", default_value = "")]
+    pub smtp_from: String,
+    /// SMTP transport security: starttls, implicit or none (plaintext)
+    #[arg(long, env = "SMTP_TLS", default_value = "starttls")]
+    pub smtp_tls: SmtpTls,
     /// Disable the read receipt feature
     #[arg(long, env = "DISABLE_READ_RECEIPTS", default_value = "false", default_missing_value = "true", num_args = 0..=1, require_equals = true, value_parser = parse_bool)]
     pub disable_read_receipts: bool,
+    /// Let signed-in senders restrict a secret to one recipient; needs OIDC with verified addresses, a fixed --oidc-session-key and a license
+    #[arg(long, env = "RESTRICTED_RECIPIENTS", default_value = "false", default_missing_value = "true", num_args = 0..=1, require_equals = true, value_parser = parse_bool)]
+    pub restricted_recipients: bool,
+    /// Let a named recipient outside the OIDC allowed domains open a restricted secret with a code emailed to them
+    #[arg(long, env = "RECIPIENT_EMAIL_CODE", default_value = "false", default_missing_value = "true", num_args = 0..=1, require_equals = true, value_parser = parse_bool)]
+    pub recipient_email_code: bool,
     /// Log level
     #[arg(long, env = "LOG_LEVEL", default_value = "info")]
     pub log_level: String,
@@ -391,6 +425,80 @@ impl Config {
         }
         if !self.webhook_secret.is_empty() && self.webhook_url.is_empty() {
             return Err("--webhook-secret is set but --webhook-url is not".into());
+        }
+        if self.smtp_host.is_empty() {
+            if !self.smtp_user.is_empty()
+                || !self.smtp_password.is_empty()
+                || !self.smtp_from.is_empty()
+            {
+                return Err(
+                    "--smtp-user, --smtp-password or --smtp-from is set but --smtp-host is not"
+                        .into(),
+                );
+            }
+        } else {
+            // Mail only goes to the signed-in creator, at an address the
+            // identity provider vouches for. OIDC in turn needs a license,
+            // which the check above already enforced.
+            if self.oidc_issuer.is_empty() {
+                return Err("--smtp-host requires OIDC: email notifications go to the signed-in user (set --oidc-issuer)".into());
+            }
+            if !self.oidc_require_verified_email {
+                return Err("--smtp-host cannot be combined with --oidc-require-verified-email=false: email notifications are only sent to verified addresses".into());
+            }
+            // Without it the key sealing stored addresses is random per
+            // process, and every restart would drop the pending notifications.
+            if self.oidc_session_key.is_empty() {
+                return Err("--smtp-host requires --oidc-session-key: it protects the stored notification addresses; generate with: openssl rand -hex 64".into());
+            }
+            if !is_valid_sender(&self.smtp_from) {
+                return Err("--smtp-from must be a valid email address".into());
+            }
+            if self.smtp_user.is_empty() != self.smtp_password.is_empty() {
+                return Err("--smtp-user and --smtp-password must be set together".into());
+            }
+        }
+        // A recipient match rests on an address the identity provider vouches
+        // for, sealed under a key that must survive restarts.
+        if self.restricted_recipients {
+            if no_license {
+                return Err("--restricted-recipients requires a valid license key".into());
+            }
+            if self.oidc_issuer.is_empty() {
+                return Err("--restricted-recipients requires OIDC: recipients prove their address by signing in (set --oidc-issuer)".into());
+            }
+            if !self.oidc_require_verified_email {
+                return Err("--restricted-recipients cannot be combined with --oidc-require-verified-email=false: a recipient must be a verified address".into());
+            }
+            if self.oidc_session_key.is_empty() {
+                return Err("--restricted-recipients requires --oidc-session-key: it protects the stored recipients; generate with: openssl rand -hex 64".into());
+            }
+        }
+        if self.recipient_email_code && !self.restricted_recipients {
+            return Err("--recipient-email-code requires --restricted-recipients".into());
+        }
+        if self.recipient_email_code && no_license {
+            return Err("--recipient-email-code requires a valid license key".into());
+        }
+        // SMTP in turn requires OIDC, verified addresses and a fixed session key.
+        if self.recipient_email_code && self.smtp_host.is_empty() {
+            return Err(
+                "--recipient-email-code requires --smtp-host: codes are sent by email".into(),
+            );
+        }
+        // Codes are for addresses the identity provider does not cover; without
+        // allowed domains every recipient could skip the sign-in.
+        if self.recipient_email_code
+            && self
+                .oidc_allowed_domains
+                .iter()
+                .all(|d| d.trim().is_empty())
+        {
+            return Err("--recipient-email-code requires --oidc-allowed-domains: codes only go to recipients outside them".into());
+        }
+        // The address a login claims is not evidence that it is verified.
+        if self.oidc_verified_email_claim.trim() == "email" {
+            return Err("--oidc-verified-email-claim cannot be email: name a claim that vouches for the address, such as xms_edov".into());
         }
         if !self.oidc_issuer.is_empty() && !self.oidc_require_verified_email {
             tracing::warn!(
@@ -499,7 +607,10 @@ impl Config {
             no_theme_switcher: self.no_theme_switcher,
             disable_secret_requests: self.disable_secret_requests,
             disable_read_receipts: self.disable_read_receipts,
+            restricted_recipients: self.restricted_recipients,
+            recipient_email_code: self.recipient_email_code,
             allow_unverified_email: !self.oidc_require_verified_email,
+            verified_email_claim: self.oidc_verified_email_claim.trim().to_owned(),
             require_auth: self.creation_requires_auth(),
             require_auth_all: self.require_auth_all,
             allowed_email_domains: list(&self.oidc_allowed_domains),
@@ -518,8 +629,10 @@ impl Config {
             theme_custom_dark: self.theme_custom_dark.clone(),
             default_expiry: self.default_expiry.clone(),
             allow_custom_expiration: self.allow_custom_expiration,
-            min_expiration: parse_expiration_duration(&self.min_expiration).unwrap_or(60),
-            max_expiration: parse_expiration_duration(&self.max_expiration).unwrap_or(90 * 86400),
+            min_expiration: parse_expiration_duration(&self.min_expiration)
+                .unwrap_or(DEFAULT_MIN_EXPIRATION),
+            max_expiration: parse_expiration_duration(&self.max_expiration)
+                .unwrap_or(DEFAULT_MAX_EXPIRATION),
             force_expiration: self.force_expiration.clone(),
         })
     }
@@ -668,6 +781,58 @@ mod tests {
     }
 
     #[test]
+    fn the_verified_email_claim_cannot_be_the_address_itself() {
+        let check = |claim: &str| {
+            config(&[&format!("--oidc-verified-email-claim={claim}")]).validate(&valid_license())
+        };
+        assert!(check("xms_edov").is_ok());
+        assert!(check(" email ").is_err());
+    }
+
+    #[test]
+    fn smtp_needs_a_license_oidc_verified_emails_and_a_sender() {
+        let oidc = "--oidc-issuer=https://id.example.com";
+        let key = format!("--oidc-session-key={}", "ab".repeat(64));
+        let host = "--smtp-host=smtp.example.com";
+        let from = "--smtp-from=yopass@example.com";
+        let with_key = |args: &[&str]| config(&[args, &[key.as_str()]].concat());
+        let check = |args: &[&str]| with_key(args).validate(&valid_license());
+        assert!(check(&[oidc, host, from]).is_ok());
+        // Entra ID: a named claim stands in for email_verified.
+        assert!(check(&[oidc, host, from, "--oidc-verified-email-claim=xms_edov"]).is_ok());
+        // The key seals the stored addresses, so it must outlive the process.
+        assert!(
+            config(&[oidc, host, from])
+                .validate(&valid_license())
+                .is_err()
+        );
+        assert!(check(&[oidc, host, from, "--smtp-tls=none", "--smtp-port=25"]).is_ok());
+        assert!(check(&[oidc, host, from, "--smtp-tls=implicit"]).is_ok());
+        assert!(check(&[oidc, host, from, "--smtp-user=u", "--smtp-password=p"]).is_ok());
+        assert!(
+            with_key(&[oidc, host, from])
+                .validate(&expired_license())
+                .is_ok()
+        );
+        assert!(
+            with_key(&[oidc, host, from])
+                .validate(&License::default())
+                .is_err()
+        );
+        for args in [
+            vec![host, from],
+            vec![oidc, host],
+            vec![oidc, host, "--smtp-from=nobody"],
+            vec![oidc, host, from, "--smtp-user=u"],
+            vec![oidc, host, from, "--oidc-require-verified-email=false"],
+        ] {
+            assert!(check(&args).is_err(), "{args:?}");
+        }
+        // A typo must not silently fall back to another TLS mode.
+        assert!(Config::try_parse_from(["yopass-server", "--smtp-tls=off"]).is_err());
+    }
+
+    #[test]
     fn s3_needs_a_bucket_and_an_absolute_endpoint() {
         let license = License::default();
         let check = |args: &[&str]| config(args).validate(&license);
@@ -699,6 +864,7 @@ mod tests {
             vec!["--file-store=ftp"],
             vec!["--database=sqlite"],
             vec!["--webhook-secret=abc"],
+            vec!["--smtp-from=yopass@example.com"],
             vec!["--tls-cert=/x"],
             vec!["--max-request-note-length=10001"],
             vec!["--oidc-session-key=abc"],

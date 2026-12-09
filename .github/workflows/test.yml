@@ -1,6 +1,10 @@
 name: Test
 # yamllint disable-line rule:truthy
-on: [pull_request]
+on:
+  pull_request: {}
+  # Codecov needs master uploads as the comparison base for PRs.
+  push:
+    branches: [master]
 jobs:
   go:
     name: Go Test
@@ -56,9 +60,11 @@ jobs:
           exit 1
 
       - name: codecov upload
-        uses: codecov/codecov-action@v3
+        uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
+          # FilmOrbit fork: no Codecov account, so a failed upload must not fail CI.
+          fail_ci_if_error: false
   rust-server:
     name: Rust Server Test
     runs-on: ubuntu-latest
@@ -78,10 +84,18 @@ jobs:
         image: memcached
         ports:
           - 11211:11211
+      # A real SMTP server with an API to read back what it received.
+      mailpit:
+        image: axllent/mailpit
+        ports:
+          - 1025:1025
+          - 8025:8025
     env:
       REDIS_URL: "redis://localhost:6379/0"
       VALKEY_URL: "redis://localhost:6380/0"
       MEMCACHED: localhost:11211
+      MAILPIT_SMTP: localhost:1025
+      MAILPIT_API: http://localhost:8025
       YOPASS_GO_SERVER: /tmp/yopass-go
     steps:
       - uses: actions/checkout@v7
@@ -141,9 +155,11 @@ jobs:
           rustup component add llvm-tools
           cargo llvm-cov --locked --lcov --output-path lcov.info --fail-under-lines 96
       - name: codecov upload
-        uses: codecov/codecov-action@v3
+        uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
+          # FilmOrbit fork: no Codecov account, so a failed upload must not fail CI.
+          fail_ci_if_error: false
           files: server/lcov.info
           flags: server
       - uses: taiki-e/install-action@v2
@@ -159,11 +175,13 @@ jobs:
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
     steps:
+      # paths-filter diffs with git on push events, so it needs the repo
+      - uses: actions/checkout@v7
       - uses: dorny/paths-filter@v4
         id: filter
         with:
           filters: |
-            rust: ['cli/**', 'rust-toolchain.toml', 'install.sh', '.github/workflows/test.yml', 'cmd/yopass/**', 'pkg/**', 'go.mod', 'go.sum']
+            rust: ['cli/**', 'rust-toolchain.toml', 'install.sh', '.github/workflows/test.yml', 'pkg/**', 'go.mod', 'go.sum']
   rust:
     name: Rust CLI Test (${{ matrix.os }})
     needs: rust-changes
@@ -224,9 +242,11 @@ jobs:
 
       - name: codecov upload
         if: runner.os == 'Linux'
-        uses: codecov/codecov-action@v3
+        uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
+          # FilmOrbit fork: no Codecov account, so a failed upload must not fail CI.
+          fail_ci_if_error: false
           files: cli/lcov.info
           flags: cli
 
@@ -345,4 +365,4 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           target: "minor"
           # Pre-1.0 "minor" bumps can break, and these handle secrets or their settings.
-          exclude: "pgp,rand,serde_yaml_ng,ureq,rust-toolchain"
+          exclude: "rand,serde_yaml_ng,rust-toolchain"

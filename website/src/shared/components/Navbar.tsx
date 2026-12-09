@@ -6,9 +6,10 @@ import FilmOrbitBrand from './FilmOrbitBrand';
 import { useTranslation } from 'react-i18next';
 import { useLocation } from 'react-router-dom';
 import { useResponderPage } from '../hooks/useResponderPage';
-import { backendDomain } from '../lib/api';
+import { backendDomain, signOut } from '../lib/api';
 import { countFulfilledRequests } from '../lib/requestStatus';
 import { REQUESTS_CHANGED_EVENT } from '../lib/requestStore';
+import { rememberLoginReturn } from '../lib/loginReturn';
 
 export default function Navbar() {
   const {
@@ -21,14 +22,18 @@ export default function Navbar() {
   const { t } = useTranslation();
   const location = useLocation();
   const responderPage = useResponderPage();
+  // The responder page of a secret request and the pages of a received secret
+  // (#/:format/:key) keep only branding and the settings menu (language,
+  // theme), so nothing distracts the recipient.
+  const minimalHeader = responderPage || /^\/[^/]+\/./.test(location.pathname);
   const [fulfilledCount, setFulfilledCount] = useState(0);
 
   // Badge with the number of requests whose secret is waiting to be
   // collected. Refreshes on navigation, whenever the local request store
   // changes, and on a slow poll for secrets provided while the tab is open.
   useEffect(() => {
-    // The minimal responder header has no badge, so skip the polling there.
-    if ((!SECRET_REQUESTS && !SECRET_REQUESTS_DRAINING) || responderPage)
+    // The minimal header has no badge, so skip the polling there.
+    if ((!SECRET_REQUESTS && !SECRET_REQUESTS_DRAINING) || minimalHeader)
       return;
     let cancelled = false;
     async function refresh() {
@@ -46,15 +51,13 @@ export default function Navbar() {
   }, [
     SECRET_REQUESTS,
     SECRET_REQUESTS_DRAINING,
-    responderPage,
+    minimalHeader,
     location.pathname,
   ]);
 
   const logo = <FilmOrbitBrand />;
 
-  // The responder page of a secret request gets a minimal header: branding
-  // and the settings menu (language, theme), no navigation links.
-  if (responderPage) {
+  if (minimalHeader) {
     return (
       <header className="fo-container sticky top-0 z-50 pt-3 sm:pt-5">
         <div className="max-w-5xl mx-auto ps-3 pe-2 sm:ps-5 rounded-full bg-base-100 shadow-[0_6px_24px_rgba(5,13,15,0.10)]">
@@ -157,32 +160,32 @@ export default function Navbar() {
 
             {OIDC_ENABLED &&
               (isAuthenticated ? (
-                <form method="POST" action={`${backendDomain}/auth/logout`}>
-                  <button
-                    type="submit"
-                    className="flex items-center gap-2 px-2 sm:px-3 py-2 text-sm font-medium text-base-content/70 hover:text-base-content hover:bg-base-200 rounded-field transition-all duration-200"
-                    title={t('auth.logout')}
+                <button
+                  type="button"
+                  onClick={signOut}
+                  className="flex items-center gap-2 px-2 sm:px-3 py-2 text-sm font-medium text-base-content/70 hover:text-base-content hover:bg-base-200 rounded-field transition-all duration-200"
+                  title={t('auth.logout')}
+                >
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    strokeWidth={1.5}
+                    stroke="currentColor"
+                    className="w-5 h-5 rtl:-scale-x-100"
                   >
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      fill="none"
-                      viewBox="0 0 24 24"
-                      strokeWidth={1.5}
-                      stroke="currentColor"
-                      className="w-5 h-5 rtl:-scale-x-100"
-                    >
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        d="M15.75 9V5.25A2.25 2.25 0 0 0 13.5 3h-6a2.25 2.25 0 0 0-2.25 2.25v13.5A2.25 2.25 0 0 0 7.5 21h6a2.25 2.25 0 0 0 2.25-2.25V15M12 9l-3 3m0 0 3 3m-3-3h12.75"
-                      />
-                    </svg>
-                    <span className="hidden sm:inline">{t('auth.logout')}</span>
-                  </button>
-                </form>
+                    <path
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      d="M15.75 9V5.25A2.25 2.25 0 0 0 13.5 3h-6a2.25 2.25 0 0 0-2.25 2.25v13.5A2.25 2.25 0 0 0 7.5 21h6a2.25 2.25 0 0 0 2.25-2.25V15M12 9l-3 3m0 0 3 3m-3-3h12.75"
+                    />
+                  </svg>
+                  <span className="hidden sm:inline">{t('auth.logout')}</span>
+                </button>
               ) : (
                 <a
                   href={`${backendDomain}/auth/login`}
+                  onClick={rememberLoginReturn}
                   className="flex items-center gap-2 px-2 sm:px-3 py-2 text-sm font-medium text-base-content/70 hover:text-base-content hover:bg-base-200 rounded-field transition-all duration-200"
                   title={t('auth.login')}
                 >

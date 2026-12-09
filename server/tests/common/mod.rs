@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod fake_s3;
+pub mod smtp;
 
 use async_trait::async_trait;
 use axum::Router;
@@ -11,6 +12,7 @@ use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use http_body_util::BodyExt;
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -19,7 +21,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tower::ServiceExt;
 use yopass_server::app::{self, App, Settings};
 use yopass_server::audit::AuditLogger;
-use yopass_server::auth::{CookieCodec, SESSION_COOKIE, SESSION_MAX_AGE, Session};
+use yopass_server::auth::{
+    CookieCodec, HOST_SESSION_COOKIE, SESSION_COOKIE, SESSION_MAX_AGE, Session,
+};
 use yopass_server::db::memcached::Memcached;
 use yopass_server::db::memory::MemoryDb;
 use yopass_server::db::redis::Redis;
@@ -78,9 +82,16 @@ pub async fn sentinel_conn(url: &str) -> redis::aio::MultiplexedConnection {
         url.host_str().unwrap(),
         url.port().unwrap()
     );
-    redis::Client::open(address)
-        .unwrap()
-        .get_multiplexed_async_connection()
+    patient(redis::Client::open(address).unwrap()).await
+}
+
+/// redis-rs gives up on a reply after 500ms, which a node busy failing over on a
+/// loaded CI runner can exceed.
+async fn patient(client: redis::Client) -> redis::aio::MultiplexedConnection {
+    let config = redis::AsyncConnectionConfig::new()
+        .set_response_timeout(Some(std::time::Duration::from_secs(10)));
+    client
+        .get_multiplexed_async_connection_with_config(&config)
         .await
         .unwrap()
 }
@@ -108,11 +119,10 @@ pub async fn sentinel_node(
         .find(|(k, _)| k == "password")
         .map(|(_, v)| v.into_owned())
         .unwrap_or_default();
-    redis::Client::open(format!("redis://:{password}@{}:{}", address.0, address.1))
-        .unwrap()
-        .get_multiplexed_async_connection()
-        .await
-        .unwrap()
+    patient(
+        redis::Client::open(format!("redis://:{password}@{}:{}", address.0, address.1)).unwrap(),
+    )
+    .await
 }
 
 pub fn valid_license() -> License {
@@ -177,7 +187,10 @@ pub struct Builder {
     pub files: Option<Arc<dyn FileStore>>,
     pub license: License,
     pub session_key: bool,
+    /// Seals recipients when sessions are on; change it to model a key rotation.
+    pub recipient_key: [u8; 32],
     pub webhooks: Option<yopass_server::webhook::WebhookNotifier>,
+    pub mail: Option<yopass_server::mail::Mailer>,
 }
 
 impl Builder {
@@ -196,7 +209,9 @@ impl Builder {
             files: Some(files),
             license: License::default(),
             session_key: false,
+            recipient_key: [10; 32],
             webhooks: None,
+            mail: None,
         }
     }
 
@@ -220,14 +235,22 @@ impl Builder {
         self
     }
 
+    /// Sessions, with restricted recipients switched on as an operator would.
+    pub fn restricted(mut self) -> Self {
+        self.settings.restricted_recipients = true;
+        self.sessions()
+    }
+
     pub fn build(self) -> Harness {
         let audit = SharedBuffer::default();
         let mut app = App::new(self.settings, self.db, self.files);
         app.license = self.license;
         app.audit_logger = Some(Arc::new(AuditLogger::new(Box::new(audit.clone()))));
         app.webhooks = self.webhooks;
+        app.mail = self.mail;
         if self.session_key {
             app.sessions = Some(CookieCodec::from_key([9; 32]));
+            app.recipients = Some(CookieCodec::from_key(self.recipient_key));
         }
         let app = Arc::new(app);
         Harness {
@@ -274,6 +297,8 @@ pub struct Req {
     method: Method,
     path: String,
     headers: Vec<(String, String)>,
+    /// Header values that are not valid text.
+    raw_headers: Vec<(String, axum::http::HeaderValue)>,
     body: Body,
 }
 
@@ -282,11 +307,17 @@ pub fn req(method: &str, path: &str) -> Req {
         method: method.parse().unwrap(),
         path: path.to_owned(),
         headers: Vec::new(),
+        raw_headers: Vec::new(),
         body: Body::empty(),
     }
 }
 
 impl Req {
+    pub fn raw_header(mut self, name: &str, value: axum::http::HeaderValue) -> Self {
+        self.raw_headers.push((name.to_owned(), value));
+        self
+    }
+
     pub fn header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_owned(), value.to_owned()));
         self
@@ -307,6 +338,9 @@ impl Harness {
     pub async fn send(&self, request: Req) -> Resp {
         let mut builder = Request::builder().method(request.method).uri(request.path);
         for (name, value) in request.headers {
+            builder = builder.header(name, value);
+        }
+        for (name, value) in request.raw_headers {
             builder = builder.header(name, value);
         }
         let mut http = builder.body(request.body).unwrap();
@@ -371,18 +405,24 @@ impl Harness {
             sub: "user-1".into(),
             email: email.into(),
             name: "User".into(),
+            email_verified: true,
+            api_token: false,
+            email_code: false,
         };
         self.cookie_for(&session)
     }
 
+    /// The cookie under both of its names, for requests over HTTP and HTTPS alike.
     pub fn cookie_for(&self, session: &Session) -> String {
+        let value = self.cookie_value_for(session);
+        format!("{SESSION_COOKIE}={value}; {HOST_SESSION_COOKIE}={value}")
+    }
+
+    pub fn cookie_value_for(&self, session: &Session) -> String {
         let codec = self.app.sessions.as_ref().expect("sessions enabled");
-        format!(
-            "{SESSION_COOKIE}={}",
-            codec
-                .seal(SESSION_COOKIE, session, SESSION_MAX_AGE)
-                .unwrap()
-        )
+        codec
+            .seal(SESSION_COOKIE, session, SESSION_MAX_AGE)
+            .unwrap()
     }
 }
 
@@ -400,6 +440,7 @@ pub fn secret(message: &str, one_time: bool) -> Secret {
         expiration: 60,
         one_time,
         require_auth: false,
+        ..Secret::default()
     }
 }
 
@@ -507,6 +548,11 @@ impl Database for FaultDb {
         self.inner.put(key, secret).await
     }
 
+    async fn create(&self, key: &str, secret: &Secret) -> Result<bool, DbError> {
+        Self::fail(&self.faults.put, key)?;
+        self.inner.create(key, secret).await
+    }
+
     async fn delete(&self, key: &str) -> Result<bool, DbError> {
         Self::fail(&self.faults.delete, key)?;
         self.inner.delete(key).await
@@ -600,6 +646,15 @@ pub const FAULT_NONE: u8 = 0;
 pub const FAULT_LOST_REPLY: u8 = 1;
 /// The command never reaches the backend.
 pub const FAULT_LOST_COMMAND: u8 = 2;
+/// The backend applies the command, but its reply is lost and every open
+/// connection is closed, as when a proxy or NAT device in between restarts.
+pub const FAULT_LOST_CONNECTIONS: u8 = 3;
+/// The same, except that the connections stay open and carry nothing more.
+pub const FAULT_SILENT_CONNECTIONS: u8 = 4;
+/// Every matching command is held back in `late` until the fault is cleared, and
+/// its client sees the connection close, as in an outage. The test sends them on
+/// afterwards: closing a connection does not take back what was written to it.
+pub const FAULT_LATE_COMMAND: u8 = 5;
 
 /// A TCP proxy in front of a real backend that loses traffic around a chosen
 /// command, proving recovery against the real server's behaviour.
@@ -607,6 +662,9 @@ pub struct LossyProxy {
     pub address: String,
     pub fault: Arc<AtomicU8>,
     pub seen: Arc<AtomicUsize>,
+    pub late: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// Faults for the next matching commands, one each, before `fault` applies.
+    pub script: Arc<Mutex<VecDeque<u8>>>,
 }
 
 fn contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
@@ -621,16 +679,27 @@ impl LossyProxy {
         let address = listener.local_addr().unwrap().to_string();
         let fault = Arc::new(AtomicU8::new(FAULT_NONE));
         let seen = Arc::new(AtomicUsize::new(0));
-        let (task_fault, task_seen) = (fault.clone(), seen.clone());
+        let late = Arc::new(Mutex::new(Vec::new()));
+        let script = Arc::new(Mutex::new(VecDeque::new()));
+        let (task_fault, task_seen, task_late, task_script) =
+            (fault.clone(), seen.clone(), late.clone(), script.clone());
+        // Tells every open connection of a fault that hits them all.
+        let (stop, _) = tokio::sync::watch::channel(FAULT_NONE);
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let upstream = upstream.clone();
-                let (fault, seen) = (task_fault.clone(), task_seen.clone());
+                let (fault, seen, late, script) = (
+                    task_fault.clone(),
+                    task_seen.clone(),
+                    task_late.clone(),
+                    task_script.clone(),
+                );
+                let stop = stop.clone();
                 tokio::spawn(async move {
                     let Ok(server) = TcpStream::connect(&upstream).await else {
                         return;
                     };
-                    pump(client, server, command, fault, seen).await;
+                    pump(client, server, command, fault, seen, late, script, stop).await;
                 });
             }
         });
@@ -638,31 +707,53 @@ impl LossyProxy {
             address,
             fault,
             seen,
+            late,
+            script,
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn pump(
     mut client: TcpStream,
     mut server: TcpStream,
     command: &[u8],
     fault: Arc<AtomicU8>,
     seen: Arc<AtomicUsize>,
+    late: Arc<Mutex<Vec<Vec<u8>>>>,
+    script: Arc<Mutex<VecDeque<u8>>>,
+    stop: tokio::sync::watch::Sender<u8>,
 ) {
     let (mut buffer_c, mut buffer_s) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
-    let mut drop_next_reply = false;
+    let mut lost_reply = FAULT_NONE;
+    let mut stopped = stop.subscribe();
     loop {
         tokio::select! {
+            // In order, so a stopped connection carries nothing more, even if
+            // the client is faster to use it than this task is to notice.
+            biased;
+            _ = stopped.changed() => {
+                if *stopped.borrow() == FAULT_SILENT_CONNECTIONS {
+                    std::future::pending::<()>().await;
+                }
+                return;
+            }
             read = client.read(&mut buffer_c) => {
                 let Ok(n) = read else { return };
                 if n == 0 { return; }
                 if contains_ignore_case(&buffer_c[..n], command) {
                     seen.fetch_add(1, Ordering::SeqCst);
-                    match fault.swap(FAULT_NONE, Ordering::SeqCst) {
-                        FAULT_LOST_REPLY => drop_next_reply = true,
+                    let scripted = script.lock().unwrap().pop_front();
+                    match scripted.unwrap_or_else(|| fault.swap(FAULT_NONE, Ordering::SeqCst)) {
+                        FAULT_NONE => {}
                         // Closing makes the client see the loss immediately.
                         FAULT_LOST_COMMAND => return,
-                        _ => {}
+                        FAULT_LATE_COMMAND => {
+                            fault.store(FAULT_LATE_COMMAND, Ordering::SeqCst);
+                            late.lock().unwrap().push(buffer_c[..n].to_vec());
+                            return;
+                        }
+                        lost => lost_reply = lost,
                     }
                 }
                 if server.write_all(&buffer_c[..n]).await.is_err() { return; }
@@ -670,7 +761,15 @@ async fn pump(
             read = server.read(&mut buffer_s) => {
                 let Ok(n) = read else { return };
                 if n == 0 { return; }
-                if drop_next_reply { return; }
+                match lost_reply {
+                    FAULT_NONE => {}
+                    FAULT_LOST_REPLY => return,
+                    // Stops every connection open now, this one included.
+                    everywhere => {
+                        stop.send_replace(everywhere);
+                        continue;
+                    }
+                }
                 if client.write_all(&buffer_s[..n]).await.is_err() { return; }
             }
         }

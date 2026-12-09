@@ -8,8 +8,8 @@ info:
     **Encrypt before you send.** The server checks the format, not the content: it
     rejects a message that is not ASCII-armored OpenPGP, but an armored message can
     still be unencrypted, and the server cannot tell. Only a correct client sends
-    ciphertext. The `label` and `note` of a secret request are stored as plain text, so
-    keep secrets out of them. Read the [API guide](https://yopass.se/docs/api) for the encryption model and a worked
+    ciphertext. The `label` and `note` of a secret request are encrypted by the client
+    as well, with a key that goes in the request link. Read the [API guide](https://yopass.se/docs/api) for the encryption model and a worked
     example, or use the [CLI](https://yopass.se/docs/cli) to skip writing encryption code.
 
     Some routes only exist when the server is configured for them. A route that
@@ -22,6 +22,7 @@ info:
     | `--disable-upload` | `POST /create/file`, `/file/{key}` and `/file/{key}/status` |
     | `--prefetch-secret=false` | `GET /secret/{key}/status` and `GET /file/{key}/status` |
     | no license | every `/request` route (an expired license keeps them, but `POST /request` answers `403`) |
+    | no `--recipient-email-code` | `/secret/{key}/code`, `/file/{key}/code` and their `/verify` routes |
 
     **Licensed features.** Secret requests, read receipts and `require_auth`
     token-gated creation need a licensed server. Operations marked
@@ -86,6 +87,15 @@ paths:
                       Every route except loading and answering a secret request
                       needs a signed-in session or an API token.
                   READ_RECEIPTS: { type: boolean }
+                  EMAIL_NOTIFICATIONS:
+                    type: boolean
+                    description: Present and `true` when signed-in users can opt in to email notifications.
+                  RESTRICTED_RECIPIENTS:
+                    type: boolean
+                    description: Present and `true` when secrets and files can be restricted to a `recipient`.
+                  RECIPIENT_EMAIL_CODE:
+                    type: boolean
+                    description: Present and `true` when a recipient may open a restricted secret with an emailed code.
                   DEFAULT_READ_RECEIPT: { type: boolean }
                   SECRET_REQUESTS: { type: boolean }
                   SECRET_REQUESTS_DRAINING:
@@ -142,6 +152,31 @@ paths:
                   type: boolean
                   default: false
                   description: Return a `receipt_token`. Requires a licensed server.
+                notify:
+                  type: boolean
+                  default: false
+                  description: >-
+                    Email the signed-in user on the first read. Needs an OIDC
+                    session and `EMAIL_NOTIFICATIONS` from `GET /config`.
+                    Implies `receipt`.
+                label:
+                  type: string
+                  maxLength: 100
+                  description: Shown in the notification email. Only used with `notify`.
+                recipient:
+                  type: string
+                  format: email
+                  description: >-
+                    The one email address that may open or delete the secret,
+                    besides its creator. Matched case-insensitively against the
+                    verified address of an OIDC sign-in, and never revealed.
+                    Needs `RESTRICTED_RECIPIENTS` from `GET /config` and a
+                    signed-in session or an API token. Implies `require_auth`.
+                    The address must be allowed to sign in, unless
+                    `RECIPIENT_EMAIL_CODE` is on and it lies outside the
+                    allowed sign-in domains. Check `restricted`
+                    in the answer: a server without the feature ignores this
+                    field.
       responses:
         "200":
           $ref: "#/components/responses/Created"
@@ -174,10 +209,14 @@ paths:
         one-time without reading it.
 
         Secrets created with `require_auth` need a signed-in session cookie. API
-        tokens cannot read them.
+        tokens cannot read them. A secret with a `recipient` opens only for that
+        recipient or its creator: `401` without a session, `403` for anyone else.
+        A refused attempt does not consume the secret. A recipient who verified an
+        emailed code sends the `codeGrant` cookie instead of a session.
       security:
         - {}
         - sessionCookie: []
+        - codeGrant: []
       responses:
         "200":
           description: The secret.
@@ -211,6 +250,8 @@ paths:
       description: |
         Removes a secret before it expires. Knowing the ID is enough, unless the
         secret was created with `require_auth`, which needs a signed-in session.
+        A secret with a `recipient` can only be deleted by that recipient or its
+        creator.
       security:
         - {}
         - sessionCookie: []
@@ -240,6 +281,83 @@ paths:
           $ref: "#/components/responses/Status"
         "404":
           $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/Error"
+  /secret/{key}/code:
+    parameters:
+      - $ref: "#/components/parameters/Key"
+    post:
+      tags: [Secrets]
+      operationId: requestSecretCode
+      summary: Email a recipient a one-time code
+      description: |
+        For a recipient who cannot sign in to this server. Needs
+        `RECIPIENT_EMAIL_CODE` from `GET /config`. A six-digit code, valid for
+        10 minutes, goes to `email` only if it is the secret's recipient and lies
+        outside the server's allowed sign-in domains. A new code replaces the
+        previous one; at most 3 are sent per secret in 10 minutes and 10 over its
+        life. The answer is the same whether or not a code was
+        sent. Both code routes take only
+        `Content-Type: application/json` and answer `415` otherwise.
+        `/file/{key}/code` is equivalent.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, example: guest@partner.example }
+      responses:
+        "202":
+          description: A code was sent if the address may open the secret.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "400":
+          $ref: "#/components/responses/Error"
+  /secret/{key}/code/verify:
+    parameters:
+      - $ref: "#/components/parameters/Key"
+    post:
+      tags: [Secrets]
+      operationId: verifySecretCode
+      summary: Trade a code for access to the secret
+      description: |
+        A correct code is used up and sets the `codeGrant` cookie, which opens
+        this one secret for 15 minutes. It cannot delete the secret or do
+        anything else. Five wrong codes burn the current one.
+        `/file/{key}/code/verify` is equivalent.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, code]
+              properties:
+                email:
+                  type: string
+                  description: The address the code was sent to. A guess with another address does not count against the code.
+                  example: guest@partner.example
+                code: { type: string, example: "042917" }
+      responses:
+        "200":
+          description: Accepted. The response sets the `codeGrant` cookie.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "400":
+          $ref: "#/components/responses/Error"
+        "403":
+          description: Wrong, expired, used or burnt code.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "503":
           $ref: "#/components/responses/Error"
   /secret/{key}/receipt:
@@ -300,6 +418,26 @@ paths:
           in: header
           description: "`true` returns a `receipt_token`. Requires a licensed server."
           schema: { type: string, enum: ["true", "false"], default: "false" }
+        - name: X-Yopass-Notify
+          in: header
+          description: >-
+            `true` emails the signed-in user on the first download. Needs an
+            OIDC session and `EMAIL_NOTIFICATIONS` from `GET /config`. Implies
+            `X-Yopass-Receipt`.
+          schema: { type: string, enum: ["true", "false"], default: "false" }
+        - name: X-Yopass-Label
+          in: header
+          description: >-
+            Percent-encoded text of at most 100 characters, shown in the
+            notification email. Only used with `X-Yopass-Notify`.
+          schema: { type: string }
+        - name: X-Yopass-Recipient
+          in: header
+          description: >-
+            Percent-encoded email address that alone may download or delete the
+            file, besides its creator. Same rules as `recipient` for secrets.
+            Send it once; an empty, undecodable or repeated header is `400`.
+          schema: { type: string }
       requestBody:
         required: true
         content:
@@ -332,10 +470,12 @@ paths:
       description: |
         Streams the encrypted bytes. A one-time file is deleted by this call. Absent
         with `--disable-upload`. Files created with `require_auth` need a signed-in
-        session cookie.
+        session cookie. A file with a recipient opens only for that recipient or
+        its creator, as for secrets.
       security:
         - {}
         - sessionCookie: []
+        - codeGrant: []
       responses:
         "200":
           description: The encrypted file.
@@ -406,6 +546,53 @@ paths:
           $ref: "#/components/responses/NotFound"
         "503":
           $ref: "#/components/responses/Error"
+  /file/{key}/code:
+    parameters:
+      - $ref: "#/components/parameters/Key"
+    post:
+      tags: [Files]
+      operationId: requestFileCode
+      summary: Email a file's recipient a one-time code
+      description: Identical to `POST /secret/{key}/code`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string }
+      responses:
+        "202":
+          description: A code was sent if the address may open the file.
+        "400":
+          $ref: "#/components/responses/Error"
+  /file/{key}/code/verify:
+    parameters:
+      - $ref: "#/components/parameters/Key"
+    post:
+      tags: [Files]
+      operationId: verifyFileCode
+      summary: Trade a code for access to the file
+      description: Identical to `POST /secret/{key}/code/verify`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, code]
+              properties:
+                email: { type: string }
+                code: { type: string }
+      responses:
+        "200":
+          description: Accepted. The response sets the `codeGrant` cookie.
+        "403":
+          description: Wrong, expired, used or burnt code.
+        "503":
+          $ref: "#/components/responses/Error"
   /request:
     post:
       tags: [Secret requests]
@@ -439,10 +626,24 @@ paths:
                   description: Lifetime in seconds. Same rules as for secrets.
                 label:
                   type: string
-                  maxLength: 100
+                  description: >-
+                    Shown to the responder. A password-encrypted, ASCII-armored
+                    OpenPGP message of a text of at most 100 characters. Plain
+                    text is rejected with 400. The password goes at the end of
+                    the request link.
                 note:
                   type: string
-                  description: Shown to the responder. Length limit is `MAX_REQUEST_NOTE_LENGTH` from `GET /config`.
+                  description: >-
+                    Shown to the responder. Encrypted like `label`, with the same
+                    password. The text is at most `MAX_REQUEST_NOTE_LENGTH`
+                    characters, from `GET /config`.
+                notify:
+                  type: boolean
+                  default: false
+                  description: >-
+                    Email the signed-in user when the request is fulfilled.
+                    Needs an OIDC session and `EMAIL_NOTIFICATIONS` from
+                    `GET /config`.
       responses:
         "200":
           description: Request created.
@@ -493,8 +694,8 @@ paths:
                   key_version:
                     type: string
                     description: Send it back unchanged when answering. Changes when the key is rotated.
-                  label: { type: string }
-                  note: { type: string }
+                  label: { type: string, description: "As sent: an OpenPGP message." }
+                  note: { type: string, description: "As sent: an OpenPGP message. Empty once fulfilled." }
                   state: { type: string, enum: [pending, fulfilled] }
                   expires_at: { type: integer, description: Unix time in seconds. }
         "404":
@@ -685,7 +886,12 @@ components:
       type: apiKey
       in: cookie
       name: yopass_session
-      description: Set by the browser sign-in flow. Scripts normally use an `apiToken` instead.
+      description: Set by the browser sign-in flow, named `__Host-yopass_session` over HTTPS. Scripts normally use an `apiToken` instead.
+    codeGrant:
+      type: apiKey
+      in: cookie
+      name: yopass_code_grant
+      description: Set by `POST /secret/{key}/code/verify` for that one secret, named `__Secure-yopass_code_grant` over HTTPS.
     receiptToken:
       type: apiKey
       in: header
@@ -717,6 +923,9 @@ components:
               receipt_token:
                 type: string
                 description: Only when a receipt was requested. Shown once.
+              restricted:
+                type: boolean
+                description: Present and `true` when the entry is restricted to a recipient.
     Status:
       description: Whether the entry is one-time or needs sign-in.
       content:
@@ -726,6 +935,9 @@ components:
             properties:
               oneTime: { type: boolean }
               requireAuth: { type: boolean }
+              restricted:
+                type: boolean
+                description: Present and `true` when only a named recipient may open it. The address is never returned.
     Receipt:
       description: The receipt.
       content:
@@ -740,6 +952,13 @@ components:
               viewed_at:
                 type: integer
                 description: Unix time in seconds. Only once it was opened.
+              viewer_email:
+                type: string
+                description: Who first opened a secret with a `recipient`.
+              access_method:
+                type: string
+                enum: [oidc, email_code]
+                description: How that viewer proved their identity.
     Error:
       description: An error. `message` says what went wrong.
       content:
@@ -771,3 +990,14 @@ components:
       type: object
       properties:
         message: { type: string, example: Secret not found }
+        error:
+          type: string
+          description: |
+            A stable code on some refusals, for clients that show their own
+            text: `recipient_unavailable`, `recipient_invalid`,
+            `recipient_cannot_sign_in`, `recipient_sign_in_again` and
+            `recipient_sign_in` when creating a restricted secret;
+            `notify_unavailable`, `notify_sign_in`, `notify_sign_in_again`,
+            `notify_address_unusable`, `label_too_long` and `label_invalid`
+            when asking for an email notification; `recipient_required` (401)
+            and `not_recipient` (403) when opening a restricted secret.

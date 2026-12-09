@@ -47,14 +47,16 @@ yopass-server \
   --theme-dark    "business"
 ```
 
-Defaults are `emerald` (light) and `dim` (dark).
+Defaults are `light` and `dark`. On these two themes Yopass uses its own green as the primary colour, unless a custom theme sets `--color-primary`.
+
+Earlier versions defaulted to `emerald` and `dim`. To keep that look, including under an existing custom theme, set `--theme-light emerald --theme-dark dim`.
 
 To hide the theme switch and keep a fixed appearance, set `--no-theme-switcher`
 (or `NO_THEME_SWITCHER=true`). This always uses `THEME_LIGHT` and
 `THEME_CUSTOM_LIGHT`, ignoring browser and saved dark-mode preferences.
 Hiding the switch does not require a license; customizing the theme still does.
 
-Available built-in theme names: `light`, `dark`, `cupcake`, `bumblebee`, `emerald`, `corporate`, `synthwave`, `retro`, `cyberpunk`, `valentine`, `halloween`, `garden`, `forest`, `aqua`, `lofi`, `pastel`, `fantasy`, `wireframe`, `black`, `luxury`, `dracula`, `cmyk`, `autumn`, `business`, `acid`, `lemonade`, `night`, `coffee`, `winter`, `dim`, `nord`, `sunset`.
+Available built-in theme names: `light`, `dark`, `cupcake`, `bumblebee`, `emerald`, `corporate`, `synthwave`, `retro`, `cyberpunk`, `valentine`, `halloween`, `garden`, `forest`, `aqua`, `lofi`, `pastel`, `fantasy`, `wireframe`, `black`, `luxury`, `dracula`, `cmyk`, `autumn`, `business`, `acid`, `lemonade`, `night`, `coffee`, `winter`, `dim`, `nord`, `sunset`, `caramellatte`, `abyss`, `silk`.
 
 ### Custom themes
 
@@ -76,7 +78,7 @@ yopass-server \
   --theme-custom-light '{"--color-primary":"oklch(50% 0.22 142)"}'
 ```
 
-All `--color-*` values must use the `oklch(...)` color format, which is what DaisyUI 4 expects. Other variable types (e.g. `--container-*`) use whatever unit is appropriate for that property, such as `rem`.
+All `--color-*` values must use the `oklch(...)` color format, which is what DaisyUI 5 uses. Other variable types (e.g. `--container-*`) use whatever unit is appropriate for that property, such as `rem`.
 
 Use the [DaisyUI theme generator](https://daisyui.com/theme-generator/) to interactively build and preview a custom theme, then copy the resulting CSS variable values and pass them as a JSON object to the `--theme-custom-light` or `--theme-custom-dark` flags.
 
@@ -153,7 +155,8 @@ services:
     ports:
       - "1337:1337"
     environment:
-      MEMCACHED: memcached:11211
+      DATABASE: redis
+      REDIS: redis://valkey:6379/0
       LICENSE_KEY: your-license-key
       APP_NAME: Acme Secrets
       THEME_LIGHT: corporate
@@ -161,10 +164,11 @@ services:
       THEME_CUSTOM_LIGHT: '{"--color-primary":"oklch(55% 0.2 250)"}'
       LOGO_URL: /mylogo.svg
     depends_on:
-      - memcached
+      - valkey
 
-  memcached:
-    image: memcached
+  valkey:
+    image: valkey/valkey:8-alpine
+    command: valkey-server --save "" --appendonly no
 ```
 
 ---

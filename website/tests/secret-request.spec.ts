@@ -246,9 +246,8 @@ test.describe('Secret Requests', () => {
   }) => {
     // Requester creates a request (generates a real key pair in the browser)
     await page.goto('/#/request');
-    // The label field warns that labels are stored unencrypted
     await expect(
-      page.locator('text=Die Beschriftung wird unverschlüsselt gespeichert'),
+      page.locator('text=Wird in deinem Browser verschlüsselt').first(),
     ).toBeVisible();
     await page.fill('#request-label', 'Staging DB password');
     await page.click('button:has-text("Anfrage-Link erstellen")');
@@ -258,6 +257,29 @@ test.describe('Secret Requests', () => {
     });
     const link = await page.locator('code').textContent();
     expect(link).toContain('/#/r/');
+    // The next steps tell the requester where the private key lives
+    await expect(page.locator('ol').first().getByRole('listitem')).toHaveCount(
+      3,
+    );
+    await expect(
+      page.locator('text=nur in diesem Browser gespeichert'),
+    ).toBeVisible();
+    await page.getByRole('button', { name: 'QR-Code anzeigen' }).click();
+    await expect(
+      page.getByRole('button', { name: 'QR-Code ausblenden' }),
+    ).toHaveAttribute('aria-expanded', 'true');
+
+    // The "server" holds only ciphertext of the label
+    const created = [...store.values()][0];
+    expect(created.label).toContain('-----BEGIN PGP MESSAGE-----');
+    expect(created.label).not.toContain('Staging');
+
+    // Without the key at the end of the link the responder is stopped
+    await page.goto(link!.slice(0, link!.lastIndexOf('/')));
+    await expect(
+      page.locator('h2:has-text("Dieser Link ist unvollständig")'),
+    ).toBeVisible();
+    await expect(page.locator('#provide-secret')).toHaveCount(0);
 
     // Responder opens the link and submits a secret (encrypted in browser)
     await page.goto(link!);
@@ -329,9 +351,11 @@ test.describe('Secret Requests', () => {
     });
     await page.goto('/#/request');
     await expect(
-      page.getByText('Nicht verschlüsselt: Alle mit dem Anfrage-Link'),
+      page.getByText(
+        'Bezeichnung und Notiz werden in deinem Browser verschlüsselt',
+      ),
     ).toBeVisible();
-    // The limit counts characters (code points) like the server. Going over
+    // The limit counts characters (code points), not UTF-16 units. Going over
     // keeps the text, marks the field invalid and blocks submit.
     const submit = page.locator('button:has-text("Anfrage-Link erstellen")');
     await page.fill('#request-note', '😀'.repeat(20));
@@ -356,17 +380,71 @@ test.describe('Secret Requests', () => {
     await expect(page.locator('h2:has-text("Anfrage erstellt")')).toBeVisible({
       timeout: 15000,
     });
-    expect([...store.values()][0].note).toBe('Read-only creds');
+    const stored = [...store.values()][0].note;
+    expect(stored).toContain('-----BEGIN PGP MESSAGE-----');
+    expect(stored).not.toContain('Read-only');
 
     await page.goto((await page.locator('code').textContent())!);
     await expect(page.getByText('Notiz der anfragenden Person')).toBeVisible();
     await expect(page.getByText('Read-only creds')).toBeVisible();
   });
 
+  test('note is collapsed on small screens until added', async ({ page }) => {
+    await mockAPI.mockConfigEndpoint({
+      SECRET_REQUESTS: true,
+      MAX_REQUEST_NOTE_LENGTH: 20,
+    });
+    await page.goto('/#/request');
+    const addNote = page.getByRole('button', { name: 'Notiz hinzufügen' });
+    // Large screens always show the note.
+    await expect(page.locator('#request-note')).toBeVisible();
+    await expect(addNote).toBeHidden();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.locator('#request-note')).toBeHidden();
+    await addNote.click();
+    await expect(page.locator('#request-note')).toBeFocused();
+    await expect(addNote).toHaveCount(0);
+  });
+
   test('note field is hidden when notes are disabled', async ({ page }) => {
     await page.goto('/#/request');
     await expect(page.locator('#request-label')).toBeVisible();
     await expect(page.locator('#request-note')).toHaveCount(0);
+  });
+
+  test('responder can remove a chosen file and pick it again', async ({
+    page,
+  }) => {
+    await page.goto('/#/request');
+    await page.fill('#request-label', 'TLS certificate');
+    await page.click('button:has-text("Anfrage-Link erstellen")');
+    await expect(page.locator('h2:has-text("Anfrage erstellt")')).toBeVisible({
+      timeout: 15000,
+    });
+    const link = await page.locator('code').textContent();
+
+    await page.goto(link!);
+    await page.click('[role="tab"]:has-text("Datei")');
+    const file = {
+      name: 'server.pem',
+      mimeType: 'application/x-pem-file',
+      buffer: Buffer.from('pem'),
+    };
+    await page.setInputFiles('#provide-file-input', file);
+    await expect(page.locator('text=server.pem')).toBeVisible();
+
+    await page.getByRole('button', { name: 'Datei entfernen' }).click();
+    await expect(page.locator('text=server.pem')).not.toBeVisible();
+    await expect(page.locator('#provide-file-input')).toBeFocused();
+    await expect(
+      page.locator('button:has-text("Verschlüsseln und senden")'),
+    ).toBeDisabled();
+
+    await page.setInputFiles('#provide-file-input', file);
+    await expect(page.locator('text=server.pem')).toBeVisible();
+    await expect(
+      page.locator('button:has-text("Verschlüsseln und senden")'),
+    ).toBeEnabled();
   });
 
   test('full flow with a file response: upload, decrypt, download', async ({
@@ -562,6 +640,29 @@ test.describe('Secret Requests', () => {
     ).toBeVisible();
   });
 
+  // The recipe in docs/secret-requests.md for API callers: a label encrypted
+  // with gpg --symmetric and the passphrase appended to the link.
+  test('reads a label an API caller encrypted with gpg', async ({ page }) => {
+    await page.goto('/#/request');
+    await page.click('button:has-text("Anfrage-Link erstellen")');
+    const link = await page.locator('code').textContent({ timeout: 15000 });
+    [...store.values()][0].label = `-----BEGIN PGP MESSAGE-----
+
+jA0EBwMCOjNrX+QDWsVg0mABBS/wFgmR5uRN7Yg8A+LMVr9IojkRtS2FSpc26MkN
+SrwEEg6AemenbdTxGUCIQMbittouPkNnVnRok7hNOBkdbf05c14ZfUoNsxoN7YEq
+A73GvX2dm7LJeATgC8YeS6g=
+=bSih
+-----END PGP MESSAGE-----`;
+
+    await page.goto(
+      link!.replace(/[^/]+$/, '0123456789abcdef0123456789abcdef'),
+    );
+    await expect(
+      page.locator('text=Production API key for ticket #4711 åäö'),
+    ).toBeVisible();
+    await expect(page.locator('#provide-secret')).toBeVisible();
+  });
+
   test('opening a revoked or expired link shows an error', async ({ page }) => {
     await page.goto('/#/r/doesNotExist12345678ab/abcdef0123456789');
     await expect(
@@ -582,7 +683,10 @@ test.describe('Secret Requests', () => {
     // Simulate a malicious server swapping the public key after creation:
     // point the stored request at a different (freshly generated) key by
     // changing the fingerprint segment of the link instead.
-    const tamperedLink = link!.replace(/\/[0-9a-f]{16}$/, '/0123456789abcdef');
+    const tamperedLink = link!.replace(
+      /\/[0-9a-f]{16}\//,
+      '/0123456789abcdef/',
+    );
     await page.goto(tamperedLink);
     await expect(
       page.locator('h2:has-text("Schlüsselverifizierung fehlgeschlagen")'),
@@ -601,7 +705,7 @@ test.describe('Secret Requests', () => {
 
     // A link truncated at the last slash has nothing to verify the server's
     // public key against, so the form must not be offered.
-    await page.goto(link!.replace(/\/[0-9a-f]{16}$/, ''));
+    await page.goto(link!.replace(/\/[0-9a-f]{16}\/[^/]+$/, ''));
     await expect(
       page.locator('h2:has-text("Schlüsselverifizierung fehlgeschlagen")'),
     ).toBeVisible();
@@ -826,6 +930,48 @@ test.describe('Secret Requests', () => {
     await expect(
       page.locator('text=Das sieht nicht wie ein gültiger Anfrage-Export aus.'),
     ).toBeVisible();
+  });
+
+  test('importing a stored request with other credentials is refused', async ({
+    page,
+  }) => {
+    await page.goto('/#/request');
+    await page.fill('#request-label', 'Keep my key');
+    await page.click('button:has-text("Anfrage-Link erstellen")');
+    await expect(page.locator('h2:has-text("Anfrage erstellt")')).toBeVisible({
+      timeout: 15000,
+    });
+
+    // An export naming the same request ID with someone else's credentials
+    await page.goto('/#/requests');
+    const stored = await page.evaluate(() =>
+      localStorage.getItem('yopass-secret-requests'),
+    );
+    const [request] = JSON.parse(stored!);
+    await page.click('button:has-text("Import")');
+    await page.setInputFiles('#request-import-file-input', {
+      name: 'yopass-request.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(
+        JSON.stringify({
+          yopassSecretRequest: 1,
+          ...request,
+          label: 'Replaced',
+          token: 'attacker-token',
+          privateKey: 'attacker-private-key',
+        }),
+      ),
+    });
+
+    await expect(
+      page.locator(
+        'text=Diese Anfrage steht bereits mit einem anderen privaten Schlüssel oder Token in deiner Liste.',
+      ),
+    ).toBeVisible();
+    await expect(page.locator('text=Keep my key')).toBeVisible();
+    expect(
+      await page.evaluate(() => localStorage.getItem('yopass-secret-requests')),
+    ).toBe(stored);
   });
 
   test('purge all revokes active requests and wipes the local store', async ({

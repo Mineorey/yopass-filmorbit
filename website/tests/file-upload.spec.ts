@@ -70,6 +70,29 @@ test.describe('File Upload', () => {
     await expect(page.locator('button[type="submit"]')).toBeEnabled();
   });
 
+  test('should remove a selected file and allow picking it again', async ({
+    page,
+  }) => {
+    const file = {
+      name: testFiles.textFile.name,
+      mimeType: testFiles.textFile.type,
+      buffer: Buffer.from(testFiles.textFile.content),
+    };
+    await page.setInputFiles('input[type="file"]', file);
+    await expect(page.locator(`text=${testFiles.textFile.name}`)).toBeVisible();
+
+    await page.getByRole('button', { name: 'Datei entfernen' }).click();
+    await expect(
+      page.locator('text=Datei ziehen & ablegen oder klicken'),
+    ).toBeVisible();
+    await expect(page.locator('input[type="file"]')).toBeFocused();
+    await expect(page.locator('button[type="submit"]')).toBeDisabled();
+
+    await page.setInputFiles('input[type="file"]', file);
+    await expect(page.locator(`text=${testFiles.textFile.name}`)).toBeVisible();
+    await expect(page.locator('button[type="submit"]')).toBeEnabled();
+  });
+
   test('should upload file with default settings', async ({ page }) => {
     await mockAPI.mockUploadFile(mockResponses.fileUploaded);
 

@@ -2,6 +2,8 @@
 
 This is __primarily__ for the project itself and needs alterations to be used in your own setup.
 
+**This deployment is no longer supported.** It runs the Go server on Lambda with DynamoDB, and 17.0.0 is the Go server's last release. The Rust server has no DynamoDB backend; run it with Valkey, Redis or Memcached instead. Secrets in DynamoDB are not migrated.
+
 ## One-time setup
 
 The stack resolves the yopass license key from SSM Parameter Store at deploy time:

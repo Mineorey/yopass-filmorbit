@@ -3,6 +3,7 @@
 
 use super::{ByteStream, FileError, FileStore};
 use crate::db::{Database, DbError, Secret};
+use crate::util::lock;
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -11,12 +12,18 @@ use futures_util::{StreamExt, stream};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::Semaphore;
 
 pub const FILE_DATA_KEY_PREFIX: &str = "filedata:";
 
 /// The most a declared Content-Length reserves before the bytes arrive, a
 /// little above the largest file that fits a default Memcached item.
 const MAX_RESERVE: u64 = 2 << 20;
+
+/// How many loads read a record at once. Each holds private copies of the whole
+/// record until it reaches the shared buffer, so unbounded, a burst of
+/// downloads costs memory per request, not per file.
+const MAX_LOADS: usize = 4;
 
 type BufferKey = (String, [u8; 32]);
 
@@ -40,7 +47,7 @@ impl AsRef<[u8]> for SharedFile {
 
 impl Drop for SharedFile {
     fn drop(&mut self) {
-        let mut buffers = self.buffers.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut buffers = lock(&self.buffers.0);
         // A new buffer for this key may already have replaced this dead entry.
         if buffers
             .get(&self.key)
@@ -54,6 +61,7 @@ impl Drop for SharedFile {
 pub struct DatabaseFileStore {
     db: Arc<dyn Database>,
     buffers: Arc<Buffers>,
+    loads: Semaphore,
 }
 
 impl DatabaseFileStore {
@@ -61,6 +69,7 @@ impl DatabaseFileStore {
         Self {
             db,
             buffers: Arc::default(),
+            loads: Semaphore::new(MAX_LOADS),
         }
     }
 
@@ -109,14 +118,17 @@ impl FileStore for DatabaseFileStore {
     }
 
     async fn load(&self, key: &str) -> Result<(ByteStream, u64), FileError> {
+        // Held only while reading and decoding, never while a client is served.
+        let _load = self.loads.acquire().await.expect("never closed");
         let secret = self
             .db
             .get(&format!("{FILE_DATA_KEY_PREFIX}{key}"))
             .await
             .map_err(storage)?;
         let buffer_key: BufferKey = (key.to_owned(), Sha256::digest(&secret.message).into());
-        let lock = || self.buffers.0.lock().unwrap_or_else(|e| e.into_inner());
-        let active = lock().get(&buffer_key).and_then(Weak::upgrade);
+        let active = lock(&self.buffers.0)
+            .get(&buffer_key)
+            .and_then(Weak::upgrade);
         let shared = match active {
             Some(shared) => shared,
             None => {
@@ -124,7 +136,7 @@ impl FileStore for DatabaseFileStore {
                 let data = STANDARD
                     .decode(&secret.message)
                     .map_err(|e| FileError::Storage(format!("decoding file data: {e}")))?;
-                let mut buffers = lock();
+                let mut buffers = lock(&self.buffers.0);
                 // Another download may have decoded the same content meanwhile.
                 match buffers.get(&buffer_key).and_then(Weak::upgrade) {
                     Some(shared) => shared,
@@ -170,6 +182,8 @@ impl AsRef<[u8]> for ArcBuffer {
 mod tests {
     use super::*;
     use crate::db::memory::MemoryDb;
+    use crate::db::{Authorize, UpdateFn};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn body(data: &'static [u8]) -> ByteStream {
         Box::pin(stream::once(async move { Ok(Bytes::from_static(data)) }))
@@ -260,6 +274,98 @@ mod tests {
         let error = store.load("AbCdEf0123456789GhIjKl").await.err().unwrap();
         assert!(error.to_string().contains("decoding file data"), "{error}");
         assert_eq!(store.tracked_buffers(), 0);
+    }
+
+    /// Holds every read until the gate closes and records how many were in
+    /// progress at once.
+    struct GatedDb {
+        inner: MemoryDb,
+        gate: Semaphore,
+        active: AtomicUsize,
+        highest: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Database for GatedDb {
+        async fn status(&self, key: &str) -> Result<Secret, DbError> {
+            self.inner.status(key).await
+        }
+        async fn get_authorized(
+            &self,
+            key: &str,
+            authorize: &Authorize,
+        ) -> Result<Secret, DbError> {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.highest.fetch_max(active, Ordering::SeqCst);
+            drop(self.gate.acquire().await);
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            self.inner.get_authorized(key, authorize).await
+        }
+        async fn delete_authorized(&self, key: &str, authorize: &Authorize) -> Result<(), DbError> {
+            self.inner.delete_authorized(key, authorize).await
+        }
+        async fn put(&self, key: &str, secret: &Secret) -> Result<(), DbError> {
+            self.inner.put(key, secret).await
+        }
+        async fn create(&self, key: &str, secret: &Secret) -> Result<bool, DbError> {
+            self.inner.create(key, secret).await
+        }
+        async fn delete(&self, key: &str) -> Result<bool, DbError> {
+            self.inner.delete(key).await
+        }
+        async fn update(&self, key: &str, update: &UpdateFn) -> Result<(), DbError> {
+            self.inner.update(key, update).await
+        }
+        async fn health(&self) -> Result<(), DbError> {
+            self.inner.health().await
+        }
+    }
+
+    #[tokio::test]
+    async fn simultaneous_loads_are_bounded() {
+        let db = Arc::new(GatedDb {
+            inner: MemoryDb::new(),
+            gate: Semaphore::new(0),
+            active: AtomicUsize::new(0),
+            highest: AtomicUsize::new(0),
+        });
+        let store = Arc::new(DatabaseFileStore::new(db.clone()));
+        store.save("k", body(b"data"), None, 60).await.unwrap();
+
+        let loads: Vec<_> = (0..8 * MAX_LOADS)
+            .map(|_| {
+                let store = store.clone();
+                tokio::spawn(async move { store.load("k").await.map(drop) })
+            })
+            .collect();
+        // Every load has run as far as it can once the scheduler has gone round.
+        for _ in 0..16 * MAX_LOADS {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(db.active.load(Ordering::SeqCst), MAX_LOADS);
+
+        db.gate.close();
+        for load in loads {
+            load.await.unwrap().unwrap();
+        }
+        // Each load in progress holds its own copies of the record.
+        assert_eq!(db.highest.load(Ordering::SeqCst), MAX_LOADS);
+        assert_eq!(store.tracked_buffers(), 0);
+    }
+
+    #[tokio::test]
+    async fn deletes_and_health_checks_go_to_the_database() {
+        let db = Arc::new(MemoryDb::new());
+        let store = DatabaseFileStore::new(db.clone());
+        store.save("k", body(b"data"), None, 60).await.unwrap();
+        store.health().await.unwrap();
+        store.delete("k").await.unwrap();
+        assert!(matches!(store.load("k").await, Err(FileError::NotFound)));
+        assert!(
+            db.status(&format!("{FILE_DATA_KEY_PREFIX}k"))
+                .await
+                .is_err()
+        );
     }
 
     #[test]

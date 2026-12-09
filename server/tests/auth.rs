@@ -165,6 +165,9 @@ async fn forged_or_foreign_session_cookies_are_ignored() {
         sub: "s".into(),
         email: "a@b.c".into(),
         name: "n".into(),
+        email_verified: true,
+        api_token: false,
+        email_code: false,
     };
     let forged = format!(
         "yopass_session={}",
@@ -349,6 +352,56 @@ async fn foreign_origin_cannot_create_with_a_session() {
     assert_eq!(own.status, 200);
 }
 
+/// Another host of the same site can set `yopass_session` for the parent domain with a
+/// longer path, so the browser sends it ahead of the user's own cookie. Over HTTPS only
+/// the `__Host-` cookie counts, even when the planted value is another account's live
+/// session.
+#[tokio::test]
+async fn a_planted_session_cookie_is_ignored_over_https() {
+    let (harness, _idp) = oidc_harness(|_| {}).await;
+    let value = |id: &str, email: &str| {
+        harness.cookie_value_for(&Session {
+            id: id.into(),
+            sub: id.into(),
+            email: email.into(),
+            name: "User".into(),
+            email_verified: true,
+            api_token: false,
+            email_code: false,
+        })
+    };
+    let alice = format!("__Host-yopass_session={}", value("a", "alice@example.com"));
+    let mallory = value("m", "mallory@example.com");
+    // Browsers refuse Domain= on a __Host- cookie, so only the bare name can be planted.
+    // An undecodable value must not hide the user's session either.
+    let planted = format!("yopass_session=garbage; yopass_session={mallory}");
+    let send = async |method: &str, path: &str, cookies: &str| {
+        harness
+            .send(
+                req(method, path)
+                    .header("x-forwarded-proto", "https")
+                    .header("cookie", cookies),
+            )
+            .await
+    };
+    let both = format!("{planted}; {alice}");
+    let me = send("GET", "/auth/me", &both).await;
+    assert_eq!(me.json()["email"], "alice@example.com");
+    assert_eq!(send("GET", "/auth/me", &planted).await.status, 401);
+    let live = format!("yopass_session={mallory}");
+    assert_eq!(send("GET", "/auth/me", &live).await.status, 401);
+
+    let logout = send("POST", "/auth/logout", &both).await;
+    assert_eq!(logout.status, 303);
+    assert_eq!(harness.last_audit()["user_email"], "alice@example.com");
+    let cleared = logout.header("set-cookie").unwrap();
+    assert!(cleared.starts_with("__Host-yopass_session=;"), "{cleared}");
+    assert_eq!(send("GET", "/auth/me", &alice).await.status, 401);
+    // Mallory's session was not Alice's to end.
+    let own = format!("__Host-yopass_session={mallory}");
+    assert_eq!(send("GET", "/auth/me", &own).await.status, 200);
+}
+
 #[tokio::test]
 async fn logout_revokes_the_replayed_cookie_and_resists_csrf() {
     for (site, denied) in [
@@ -395,6 +448,35 @@ async fn logout_revokes_the_replayed_cookie_and_resists_csrf() {
     assert_eq!(harness.get("/auth/logout").await.status, 404);
 }
 
+/// Signing in again replaces the session cookie, so the old session must not
+/// outlive it: logout from this browser could no longer revoke it.
+#[tokio::test]
+async fn signing_in_again_revokes_the_replaced_session() {
+    let (harness, idp) = oidc_harness(|_| {}).await;
+    let old = harness.session_cookie("user@example.com");
+    let me = || req("GET", "/auth/me").header("cookie", &old);
+    assert_eq!(harness.send(me()).await.status, 200);
+    let (state, flow_cookie) = begin_login(&harness, &idp, &[]).await;
+    let callback = |code: &str| {
+        req("GET", &format!("/auth/callback?code={code}&state={state}"))
+            .header("cookie", &format!("{flow_cookie}; {old}"))
+    };
+    // A failed sign-in keeps the session it would have replaced.
+    assert_eq!(harness.send(callback("made-up")).await.status, 401);
+    assert_eq!(harness.send(me()).await.status, 200);
+    let callback = harness.send(callback("good-code")).await;
+    assert_eq!(callback.status, 302, "{}", callback.text());
+    let new = set_cookie_named(&callback, "yopass_session").unwrap();
+    let new = new.split(';').next().unwrap().to_owned();
+    assert_eq!(
+        harness.send(me()).await.status,
+        401,
+        "the replaced cookie must stop working"
+    );
+    let current = req("GET", "/auth/me").header("cookie", &new);
+    assert_eq!(harness.send(current).await.status, 200);
+}
+
 #[tokio::test]
 async fn split_origin_logout_is_checked_by_origin() {
     let (harness, _idp) = oidc_harness(|s| s.frontend_url = "https://app.example.com".into()).await;
@@ -417,6 +499,76 @@ async fn split_origin_logout_is_checked_by_origin() {
         .await;
     assert_eq!(own.status, 303);
     assert_eq!(own.header("location"), Some("https://app.example.com/"));
+}
+
+/// The CORS middleware answers before any handler, so it has to leave the denied
+/// record a same-origin deployment gets from the handler.
+#[tokio::test]
+async fn split_origin_refusals_are_audited() {
+    const KEY: &str = "0123456789abcdefghijkl";
+    for (method, template, event) in [
+        ("POST", "/auth/logout", "auth.logout"),
+        ("POST", "/create/secret", "secret.created"),
+        ("DELETE", "/secret/{key}", "secret.deleted"),
+        ("POST", "/create/file", "file.uploaded"),
+        ("DELETE", "/file/{key}", "file.deleted"),
+        ("POST", "/request", "request.created"),
+        ("DELETE", "/request/{key}", "request.revoked"),
+        ("POST", "/request/{key}/secret", "request.fulfilled"),
+        ("PUT", "/request/{key}/key", "request.key_rotated"),
+    ] {
+        let path = template.replace("{key}", KEY);
+        let (harness, _idp) = oidc_harness(|s| {
+            s.frontend_url = "https://app.example.com".into();
+            s.require_auth = true;
+        })
+        .await;
+        let response = harness
+            .send(
+                req(method, &path)
+                    .header("cookie", &harness.session_cookie("user@example.com"))
+                    .header("origin", "https://evil.example.com"),
+            )
+            .await;
+        assert_eq!(response.status, 403, "{method} {path}");
+        let events = harness.audit_events();
+        assert_eq!(events.len(), 1, "{method} {path}");
+        assert_eq!(events[0]["event"], event, "{method} {path}");
+        assert_eq!(events[0]["outcome"], "denied", "{method} {path}");
+        assert_eq!(events[0]["error"], "cross-origin request");
+        // A cookie sent from a foreign origin must not attribute the event.
+        assert!(events[0].get("user_email").is_none(), "{method} {path}");
+        let secret_id = template
+            .contains("{key}")
+            .then(|| json!(yopass_server::util::redact_secret_id(KEY)));
+        assert_eq!(events[0].get("secret_id"), secret_id.as_ref(), "{path}");
+    }
+
+    // As in the handlers, the key is decoded and a malformed one is not an event.
+    let (harness, _idp) = oidc_harness(|s| s.frontend_url = "https://app.example.com".into()).await;
+    let foreign = |method, path| req(method, path).header("origin", "https://evil.example.com");
+    let evil = |path| foreign("DELETE", path);
+    let encoded = format!("/secret/%30{}", &KEY[1..]);
+    assert_eq!(harness.send(evil(&encoded)).await.status, 403);
+    let events = harness.audit_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0]["secret_id"],
+        yopass_server::util::redact_secret_id(KEY)
+    );
+    assert_eq!(harness.send(evil("/secret/malformed")).await.status, 403);
+    assert_eq!(harness.audit_events().len(), 1);
+    // Refused too, but no handler would have audited them: no such route, and a
+    // route that changes nothing with this method.
+    assert_eq!(
+        harness.send(foreign("POST", "/no-such-route")).await.status,
+        403
+    );
+    assert_eq!(
+        harness.send(foreign("PUT", "/create/secret")).await.status,
+        403
+    );
+    assert_eq!(harness.audit_events().len(), 1);
 }
 
 #[tokio::test]
@@ -495,6 +647,30 @@ async fn api_tokens_only_open_creation() {
             .status,
         401
     );
+}
+
+/// Under require-auth-all a token reaches the retrieval handler, where an
+/// email-shaped name must not pass for a signed-in user.
+#[tokio::test]
+async fn an_email_shaped_api_token_cannot_read_protected_secrets() {
+    let (harness, _idp) = oidc_harness(|s| {
+        s.require_auth = true;
+        s.require_auth_all = true;
+        s.api_tokens =
+            parse_api_tokens(&["ci@example.com:0123456789abcdef0123".to_string()]).unwrap();
+    })
+    .await;
+    let token = |r: common::Req| r.header("authorization", "Bearer 0123456789abcdef0123");
+    let body = json!({ "message": PGP_MESSAGE, "expiration": 3600, "require_auth": true });
+    let created = harness
+        .send(token(req("POST", "/create/secret")).json(&body))
+        .await;
+    assert_eq!(created.status, 200);
+    let key = created.message();
+    let retrieve = harness
+        .send(token(req("GET", &format!("/secret/{key}"))))
+        .await;
+    assert_eq!(retrieve.status, 403);
 }
 
 #[tokio::test]
@@ -590,6 +766,41 @@ async fn require_auth_all_gates_everything_but_fulfilment() {
             )
             .await;
         assert_ne!(signed_in.status, 401);
+        if !all {
+            continue;
+        }
+        // Token-authorized handlers still name the user the gate admitted.
+        let cookie = harness.session_cookie("a@example.com");
+        for (method, path, name) in [
+            (
+                "GET",
+                format!("/secret/{id}/receipt"),
+                "secret.receipt_checked",
+            ),
+            (
+                "GET",
+                format!("/file/{id}/receipt"),
+                "secret.receipt_checked",
+            ),
+            ("DELETE", format!("/request/{id}"), "request.revoked"),
+            (
+                "GET",
+                format!("/request/{id}/secret"),
+                "request.secret_accessed",
+            ),
+            ("PUT", format!("/request/{id}/key"), "request.key_rotated"),
+        ] {
+            harness
+                .send(
+                    req(method, &path)
+                        .header("cookie", &cookie)
+                        .json(&json!({})),
+                )
+                .await;
+            let event = harness.last_audit();
+            assert_eq!(event["event"], name, "{method} {path}");
+            assert_eq!(event["user_email"], "a@example.com", "{method} {path}");
+        }
     }
 }
 
@@ -599,6 +810,14 @@ async fn require_auth_all_fails_closed_without_oidc() {
         .licensed()
         .settings(|s| s.require_auth_all = true)
         .build();
+    let creation_only = Builder::new()
+        .licensed()
+        .settings(|s| s.require_auth = true)
+        .build();
+    let created = creation_only
+        .send(req("POST", "/create/secret").json(&json!({})))
+        .await;
+    assert_eq!(created.status, 401, "require_auth alone");
     for (method, path) in [
         ("POST", "/create/secret"),
         ("GET", "/secret/00000000-0000-4000-8000-000000000000"),
@@ -622,6 +841,9 @@ async fn handler_keeps_the_identity_that_passed_the_gate() {
         sub: "u".into(),
         email: "a@b.c".into(),
         name: "n".into(),
+        email_verified: true,
+        api_token: false,
+        email_code: false,
     };
     let cookie = harness.cookie_for(&session);
     // Revocation lands right after the gate's lookup.
@@ -705,6 +927,7 @@ async fn cookie_attributes_follow_the_deployment() {
         .session_set_cookie
         .unwrap();
     assert!(secure.contains("Secure"), "{secure}");
+    assert!(secure.starts_with("__Host-yopass_session="), "{secure}");
 
     let split = run_login(
         &config,
@@ -717,6 +940,7 @@ async fn cookie_attributes_follow_the_deployment() {
     .unwrap();
     assert!(split.contains("SameSite=None"), "{split}");
     assert!(split.contains("Secure"), "{split}");
+    assert!(split.starts_with("__Host-yopass_session="), "{split}");
 }
 
 #[tokio::test]
@@ -742,9 +966,14 @@ struct IdpBehaviour {
     userinfo: Value,
     id_token_sub: String,
     id_token_nonce: Option<String>,
-    id_token_aud: String,
+    id_token_aud: Value,
+    id_token_azp: Option<String>,
     id_token_iss: Option<String>,
     id_token_exp: i64,
+    /// Further ID token claims, as an object.
+    id_token_extra: Value,
+    /// A number or an RFC 3339 string, to cover both forms providers send.
+    id_token_iat: Value,
     signing_key: &'static str,
     published_key: &'static str,
     algorithm: Algorithm,
@@ -754,6 +983,9 @@ struct IdpBehaviour {
     userinfo_raw: Option<(u16, String)>,
     /// Advertises only client_secret_post for the token endpoint.
     post_only: bool,
+    /// Sends `updated_at` as an RFC 3339 string, as Auth0 does.
+    rfc3339_updated_at: bool,
+    jwks_at_the_discovery_url: bool,
 }
 
 #[derive(Clone)]
@@ -769,14 +1001,23 @@ struct IdpState {
     token_requests: Vec<Value>,
     jwks_requests: usize,
     jwks_down: bool,
+    token_delay: Duration,
+    token_requests_open: usize,
+    token_requests_open_peak: usize,
 }
 
 async fn discovery(State(idp): State<FakeIdp>) -> Response {
     let issuer = &idp.issuer;
-    let methods = if idp.state.lock().unwrap().behaviour.post_only {
+    let behaviour = idp.state.lock().unwrap().behaviour.clone();
+    let methods = if behaviour.post_only {
         json!(["client_secret_post"])
     } else {
         json!(["client_secret_basic", "client_secret_post"])
+    };
+    let jwks_uri = if behaviour.jwks_at_the_discovery_url {
+        format!("{issuer}/.well-known/openid-configuration")
+    } else {
+        format!("{issuer}/jwks")
     };
     axum::Json(json!({
         "token_endpoint_auth_methods_supported": methods,
@@ -784,7 +1025,7 @@ async fn discovery(State(idp): State<FakeIdp>) -> Response {
         "authorization_endpoint": format!("{issuer}/authorize"),
         "token_endpoint": format!("{issuer}/token"),
         "userinfo_endpoint": format!("{issuer}/userinfo"),
-        "jwks_uri": format!("{issuer}/jwks"),
+        "jwks_uri": jwks_uri,
         "response_types_supported": ["code"],
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["ES256"],
@@ -810,7 +1051,17 @@ async fn jwks(State(idp): State<FakeIdp>) -> Response {
 async fn token(State(idp): State<FakeIdp>, body: bytes::Bytes) -> Response {
     let form: std::collections::HashMap<String, String> =
         url::form_urlencoded::parse(&body).into_owned().collect();
+    let delay = {
+        let mut state = idp.state.lock().unwrap();
+        state.token_requests_open += 1;
+        state.token_requests_open_peak = state
+            .token_requests_open_peak
+            .max(state.token_requests_open);
+        state.token_delay
+    };
+    tokio::time::sleep(delay).await;
     let mut state = idp.state.lock().unwrap();
+    state.token_requests_open -= 1;
     state.token_requests.push(json!(form));
     let behaviour = state.behaviour.clone();
     if behaviour.fail_token || form.get("code").map(String::as_str) != Some("good-code") {
@@ -832,19 +1083,28 @@ async fn token(State(idp): State<FakeIdp>, body: bytes::Bytes) -> Response {
         .id_token_nonce
         .clone()
         .unwrap_or_else(|| state.last_nonce.clone());
-    let claims = json!({
+    let mut claims = json!({
         "iss": behaviour.id_token_iss.clone().unwrap_or_else(|| idp.issuer.clone()),
         "sub": behaviour.id_token_sub,
         "aud": behaviour.id_token_aud,
         "exp": behaviour.id_token_exp,
-        "iat": now_unix(),
+        "iat": behaviour.id_token_iat,
         "nonce": nonce,
     });
+    if let Some(azp) = &behaviour.id_token_azp {
+        claims["azp"] = json!(azp);
+    }
+    if behaviour.rfc3339_updated_at {
+        claims["updated_at"] = json!("2026-01-01T00:00:00.000Z");
+    }
+    for (name, value) in behaviour.id_token_extra.as_object().unwrap() {
+        claims[name] = value.clone();
+    }
     let mut header = Header::new(behaviour.algorithm);
     header.kid = Some("k1".into());
     let key = if behaviour.algorithm == Algorithm::HS256 {
         // Attack: signed with the public client secret.
-        EncodingKey::from_secret(b"client-secret")
+        EncodingKey::from_secret(b"client-secret").unwrap()
     } else {
         EncodingKey::from_ec_pem(behaviour.signing_key.as_bytes()).unwrap()
     };
@@ -872,9 +1132,12 @@ fn default_behaviour() -> IdpBehaviour {
         userinfo: json!({"sub": "user-1", "email": "user@example.com", "email_verified": true, "name": "User"}),
         id_token_sub: "user-1".into(),
         id_token_nonce: None,
-        id_token_aud: "client-id".into(),
+        id_token_aud: json!("client-id"),
+        id_token_azp: None,
         id_token_iss: None,
         id_token_exp: now_unix() + 600,
+        id_token_extra: json!({}),
+        id_token_iat: json!(now_unix()),
         signing_key: SIGNING_KEY,
         published_key: SIGNING_KEY,
         algorithm: Algorithm::ES256,
@@ -882,13 +1145,20 @@ fn default_behaviour() -> IdpBehaviour {
         fail_token: false,
         userinfo_raw: None,
         post_only: false,
+        rfc3339_updated_at: false,
+        jwks_at_the_discovery_url: false,
     }
 }
 
 impl FakeIdp {
     async fn start() -> (Self, OidcConfig) {
+        Self::start_as("127.0.0.1").await
+    }
+
+    /// Like `start`, but the provider names itself `host` in every URL it hands out.
+    async fn start_as(host: &str) -> (Self, OidcConfig) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let issuer = format!("http://{host}:{}", listener.local_addr().unwrap().port());
         let idp = Self {
             issuer: issuer.clone(),
             state: Arc::new(Mutex::new(IdpState {
@@ -898,6 +1168,9 @@ impl FakeIdp {
                 token_requests: Vec::new(),
                 jwks_requests: 0,
                 jwks_down: false,
+                token_delay: Duration::ZERO,
+                token_requests_open: 0,
+                token_requests_open_peak: 0,
             })),
         };
         let router = Router::new()
@@ -913,6 +1186,8 @@ impl FakeIdp {
             client_secret: "client-secret".into(),
             redirect_url: "http://yopass.test/auth/callback".into(),
             session_key: String::new(),
+            http_client: None,
+            endpoint_check: None,
         };
         (idp, config)
     }
@@ -936,6 +1211,7 @@ fn harness_with_oidc(
     app.audit_logger = Some(Arc::new(AuditLogger::new(Box::new(audit.clone()))));
     app.oidc = Some(oidc);
     app.sessions = Some(CookieCodec::from_key([9; 32]));
+    app.recipients = Some(CookieCodec::from_key([10; 32]));
     let app = Arc::new(app);
     Harness {
         router: app::router(app.clone()),
@@ -1008,7 +1284,9 @@ async fn begin_login(harness: &Harness, idp: &FakeIdp, extra: &[(&str, &str)]) -
     assert!(!query_param(&location, "code_challenge").is_empty());
     assert!(query_param(&location, "scope").contains("openid"));
     idp.state.lock().unwrap().last_nonce = query_param(&location, "nonce");
-    let cookie = set_cookie_named(&login, "yopass_oidc_flow").expect("flow cookie");
+    let cookie = set_cookie_named(&login, "__Host-yopass_oidc_flow")
+        .or_else(|| set_cookie_named(&login, "yopass_oidc_flow"))
+        .expect("flow cookie");
     assert!(
         cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax"),
         "{cookie}"
@@ -1035,7 +1313,8 @@ async fn run_login(
         request = request.header(name, value);
     }
     let callback = harness.send(request).await;
-    let session_set_cookie = set_cookie_named(&callback, "yopass_session");
+    let session_set_cookie = set_cookie_named(&callback, "yopass_session")
+        .or_else(|| set_cookie_named(&callback, "__Host-yopass_session"));
     LoginFlow {
         harness,
         callback,
@@ -1070,6 +1349,209 @@ async fn login_flow_issues_a_working_session() {
     // The exchange proved possession of the PKCE verifier and client secret.
     let requests = idp.state.lock().unwrap().token_requests.clone();
     assert!(requests[0]["code_verifier"].as_str().unwrap().len() >= 43);
+}
+
+/// Anyone can get a flow cookie, so a burst of callbacks must reach the provider
+/// a few at a time instead of each holding a provider connection.
+#[tokio::test]
+async fn a_burst_of_callbacks_reaches_the_provider_a_few_at_a_time() {
+    let (harness, idp) = oidc_harness(|_| {}).await;
+    idp.state.lock().unwrap().token_delay = Duration::from_millis(100);
+    let (state, flow_cookie) = begin_login(&harness, &idp, &[]).await;
+    let path = format!("/auth/callback?code=made-up&state={state}");
+    let burst = (0..200).map(|_| harness.send(req("GET", &path).header("cookie", &flow_cookie)));
+    let answers = futures_util::future::join_all(burst).await;
+    // Queued, not refused: each callback still reaches the provider.
+    assert!(answers.iter().all(|a| a.status == 401));
+    let peak = idp.state.lock().unwrap().token_requests_open_peak;
+    assert!((1..=32).contains(&peak), "{peak}");
+    idp.state.lock().unwrap().token_delay = Duration::ZERO;
+    assert_eq!(login_status(&harness, &idp).await, StatusCode::FOUND);
+}
+
+/// The provider's name resolves only through the supplied client, so a login
+/// succeeds only if discovery, keys, token and userinfo all went through it.
+#[tokio::test]
+async fn a_supplied_http_client_makes_every_provider_request() {
+    let (idp, mut config) = FakeIdp::start_as("idp.invalid").await;
+    assert!(
+        Oidc::discover(&config).await.is_err(),
+        "the default client cannot reach the provider"
+    );
+    config.http_client = Some(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .resolve("idp.invalid", "127.0.0.1:0".parse().unwrap())
+            .build()
+            .unwrap(),
+    );
+    let flow = run_login(&config, &idp, |_| {}, &[]).await;
+    assert_eq!(flow.callback.status, 302, "{}", flow.callback.text());
+    assert!(flow.session_set_cookie.is_some());
+    assert_eq!(idp.state.lock().unwrap().token_requests.len(), 1);
+}
+
+/// Records every endpoint the check is asked about and refuses `refuse`.
+fn endpoint_check(
+    refuse: &'static str,
+) -> (Arc<Mutex<Vec<String>>>, yopass_server::auth::EndpointCheck) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let check = move |url: &url::Url| {
+        log.lock().unwrap().push(url.path().to_owned());
+        if url.path() == refuse {
+            Err("not on the allow list".to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    (seen, Arc::new(check))
+}
+
+#[tokio::test]
+async fn an_endpoint_check_sees_every_provider_endpoint() {
+    let (idp, mut config) = FakeIdp::start().await;
+    let (seen, check) = endpoint_check("");
+    config.endpoint_check = Some(check);
+    let flow = run_login(&config, &idp, |_| {}, &[]).await;
+    assert_eq!(flow.callback.status, 302, "{}", flow.callback.text());
+    assert_eq!(*seen.lock().unwrap(), ["/jwks", "/token", "/userinfo"]);
+}
+
+/// Discovery fetches the keys itself, so the check must run before that request.
+#[tokio::test]
+async fn a_refused_keys_endpoint_fails_discovery_before_it_is_requested() {
+    let (idp, mut config) = FakeIdp::start().await;
+    config.endpoint_check = Some(endpoint_check("/jwks").1);
+    let error = Oidc::discover(&config).await.err().unwrap();
+    assert!(error.contains("jwks_uri"), "{error}");
+    assert!(error.contains("not on the allow list"), "{error}");
+    assert_eq!(jwks_requests(&idp), 0);
+}
+
+/// Only the first request for the discovery document goes unchecked.
+#[tokio::test]
+async fn a_keys_endpoint_at_the_discovery_url_is_still_checked() {
+    let (idp, mut config) = FakeIdp::start().await;
+    idp.set(|b| b.jwks_at_the_discovery_url = true);
+    config.endpoint_check = Some(endpoint_check("/.well-known/openid-configuration").1);
+    let error = Oidc::discover(&config).await.err().unwrap();
+    assert!(error.contains("jwks_uri"), "{error}");
+    assert!(error.contains("not on the allow list"), "{error}");
+}
+
+#[tokio::test]
+async fn a_refused_token_or_userinfo_endpoint_fails_discovery() {
+    for (path, name) in [
+        ("/token", "token_endpoint"),
+        ("/userinfo", "userinfo_endpoint"),
+    ] {
+        let (_idp, mut config) = FakeIdp::start().await;
+        config.endpoint_check = Some(endpoint_check(path).1);
+        let error = Oidc::discover(&config).await.err().unwrap();
+        assert!(error.contains(name), "{error}");
+        assert!(error.contains("not on the allow list"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn login_accepts_rfc3339_updated_at() {
+    let (idp, config) = FakeIdp::start().await;
+    idp.set(|b| b.rfc3339_updated_at = true);
+    let flow = run_login(&config, &idp, |_| {}, &[]).await;
+    assert_eq!(flow.callback.status, 302, "{}", flow.callback.text());
+    assert!(flow.session_set_cookie.is_some());
+}
+
+/// Zitadel's shape: the project ID beside the client ID in `aud`, with `azp`.
+#[tokio::test]
+async fn login_accepts_extra_audiences() {
+    let (idp, config) = FakeIdp::start().await;
+    idp.set(|b| {
+        b.id_token_aud = json!(["client-id", "project-id"]);
+        b.id_token_azp = Some("client-id".into());
+    });
+    let flow = run_login(&config, &idp, |_| {}, &[]).await;
+    assert_eq!(flow.callback.status, 302, "{}", flow.callback.text());
+    assert!(flow.session_set_cookie.is_some());
+}
+
+#[tokio::test]
+async fn login_accepts_issue_times_up_to_clock_skew() {
+    let (idp, config) = FakeIdp::start().await;
+    for iat in [json!(now_unix() + 60), json!("2020-01-01T00:00:00Z")] {
+        idp.set(|b| b.id_token_iat = iat.clone());
+        let flow = run_login(&config, &idp, |_| {}, &[]).await;
+        assert_eq!(
+            flow.callback.status,
+            302,
+            "iat {iat}: {}",
+            flow.callback.text()
+        );
+    }
+}
+
+/// A callback that cannot get an exchange slot in time is refused, not left waiting.
+#[tokio::test]
+async fn callbacks_that_wait_too_long_for_the_provider_are_refused() {
+    let (idp, config) = FakeIdp::start().await;
+    let oidc = Oidc::discover(&config).await.unwrap();
+    let harness = with_oidc(oidc.with_exchange_wait(Duration::from_millis(50)));
+    idp.state.lock().unwrap().token_delay = Duration::from_millis(500);
+    let (state, flow_cookie) = begin_login(&harness, &idp, &[]).await;
+    let path = format!("/auth/callback?code=made-up&state={state}");
+    let burst = (0..40).map(|_| harness.send(req("GET", &path).header("cookie", &flow_cookie)));
+    let answers = futures_util::future::join_all(burst).await;
+    let refused = answers.iter().filter(|a| a.status == 503).count();
+    assert_eq!(refused, 8);
+    assert!(answers.iter().all(|a| a.status == 401 || a.status == 503));
+    let audits = harness.audit_events();
+    let busy = audits
+        .iter()
+        .filter(|e| {
+            e["event"] == "auth.callback_failed" && e["error"] == "too many logins in progress"
+        })
+        .count();
+    assert_eq!(busy, 8);
+}
+
+/// Another host of the same site can set `yopass_oidc_flow` for the parent domain,
+/// and with a longer `Path` the browser sends it ahead of ours. The value can be
+/// made up or come from a login that host started itself.
+#[tokio::test]
+async fn a_planted_flow_cookie_does_not_block_an_https_login() {
+    let (harness, idp) = oidc_harness(|_| {}).await;
+    let https = [("x-forwarded-proto", "https")];
+    let (_, someone_elses) = begin_login(&harness, &idp, &https).await;
+    let sealed = someone_elses.split_once('=').unwrap().1;
+    for planted in ["x", sealed] {
+        let (state, flow_cookie) = begin_login(&harness, &idp, &https).await;
+        // Browsers refuse the __Host- name from another host.
+        assert!(flow_cookie.starts_with("__Host-"), "{flow_cookie}");
+        let callback = harness
+            .send(
+                req(
+                    "GET",
+                    &format!("/auth/callback?code=good-code&state={state}"),
+                )
+                .header("x-forwarded-proto", "https")
+                .header(
+                    "cookie",
+                    &format!("yopass_oidc_flow={planted}; {flow_cookie}"),
+                ),
+            )
+            .await;
+        assert_eq!(callback.status, 302, "{}", callback.text());
+        let cleared = set_cookie_named(&callback, "__Host-yopass_oidc_flow").unwrap();
+        assert!(
+            cleared.contains("Max-Age=0")
+                && cleared.contains("Secure")
+                && cleared.contains("Path=/"),
+            "{cleared}"
+        );
+        assert!(!cleared.contains("Domain"), "{cleared}");
+    }
 }
 
 /// One full login against an existing server, returning the callback's status.
@@ -1160,7 +1642,7 @@ async fn other_token_failures_do_not_refetch() {
     let oidc = Oidc::discover(&config).await.unwrap();
     let harness = with_oidc(oidc.with_jwks_refetch_after(Duration::ZERO));
     assert_eq!(login_status(&harness, &idp).await, 302);
-    idp.set(|b| b.id_token_aud = "another-client".into());
+    idp.set(|b| b.id_token_aud = json!("another-client"));
     assert_eq!(login_status(&harness, &idp).await, 401);
     assert_eq!(jwks_requests(&idp), 1);
 }
@@ -1239,8 +1721,25 @@ async fn forged_id_tokens_are_rejected() {
     assert_rejected(
         &idp,
         &config,
-        |b| b.id_token_aud = "another-client".into(),
+        |b| b.id_token_aud = json!("another-client"),
         "wrong audience",
+    )
+    .await;
+    assert_rejected(
+        &idp,
+        &config,
+        |b| {
+            b.id_token_aud = json!(["client-id", "another-client"]);
+            b.id_token_azp = Some("another-client".into());
+        },
+        "issued to another client",
+    )
+    .await;
+    assert_rejected(
+        &idp,
+        &config,
+        |b| b.id_token_aud = json!(["client-id", "another-client"]),
+        "several audiences without azp",
     )
     .await;
     assert_rejected(
@@ -1255,6 +1754,20 @@ async fn forged_id_tokens_are_rejected() {
         &config,
         |b| b.id_token_exp = now_unix() - 600,
         "expired",
+    )
+    .await;
+    assert_rejected(
+        &idp,
+        &config,
+        |b| b.id_token_iat = json!(now_unix() + 400),
+        "issued in the future",
+    )
+    .await;
+    assert_rejected(
+        &idp,
+        &config,
+        |b| b.id_token_iat = json!("2099-01-01T00:00:00Z"),
+        "issued in the future as RFC 3339",
     )
     .await;
     assert_rejected(
@@ -1413,6 +1926,110 @@ async fn expired_license_blocks_new_logins_but_keeps_sessions_and_protection() {
     assert_eq!(harness.get("/config").await.json()["OIDC_ENABLED"], true);
 }
 
+/// Microsoft Entra ID never sends `email_verified`; an operator can name the ID
+/// token claim that vouches for the address instead.
+#[tokio::test]
+async fn a_named_id_token_claim_counts_as_a_verified_email() {
+    let (idp, config) = FakeIdp::start().await;
+    let login = async |claim: &'static str, id_token: Value| {
+        idp.set(|b| {
+            b.userinfo = json!({"sub": "user-1", "email": "user@example.com"});
+            b.id_token_extra = id_token;
+        });
+        let flow = run_login(
+            &config,
+            &idp,
+            |s| s.verified_email_claim = claim.into(),
+            &[],
+        )
+        .await;
+        (flow.callback.status, flow)
+    };
+    for (claim, id_token) in [
+        (
+            "xms_edov",
+            json!({"email": "User@Example.com", "xms_edov": true}),
+        ),
+        (
+            "xms_edov",
+            json!({"email": "user@example.com", "xms_edov": "True"}),
+        ),
+        (
+            "xms_edov",
+            json!({"email": "user@example.com", "xms_edov": "1"}),
+        ),
+        (
+            "verified_primary_email",
+            json!({"verified_primary_email": ["USER@example.com"]}),
+        ),
+        (
+            "verified_primary_email",
+            json!({"verified_primary_email": "user@example.com"}),
+        ),
+    ] {
+        let (status, flow) = login(claim, id_token.clone()).await;
+        assert_eq!(status, 302, "{id_token}");
+        // The session carries it, which is what email notifications check.
+        let cookie = flow.session_set_cookie.unwrap();
+        let value = cookie.split(';').next().unwrap().split_once('=').unwrap().1;
+        let session: Session = flow
+            .harness
+            .app
+            .sessions
+            .as_ref()
+            .unwrap()
+            .open(yopass_server::auth::SESSION_COOKIE, value)
+            .unwrap();
+        assert!(session.email_verified, "{id_token}");
+    }
+    for (claim, id_token) in [
+        // Not opted in.
+        ("", json!({"email": "user@example.com", "xms_edov": true})),
+        ("xms_edov", json!({"email": "user@example.com"})),
+        (
+            "xms_edov",
+            json!({"email": "user@example.com", "xms_edov": false}),
+        ),
+        (
+            "xms_edov",
+            json!({"email": "user@example.com", "xms_edov": 1}),
+        ),
+        // The flag speaks for the token's own address, which is another one.
+        (
+            "xms_edov",
+            json!({"email": "other@example.com", "xms_edov": true}),
+        ),
+        ("xms_edov", json!({"xms_edov": true})),
+        (
+            "verified_primary_email",
+            json!({"verified_primary_email": ["other@example.com"]}),
+        ),
+        (
+            "verified_primary_email",
+            json!({"verified_primary_email": []}),
+        ),
+    ] {
+        let (status, flow) = login(claim, id_token.clone()).await;
+        assert_eq!(status, 403, "{claim} {id_token}");
+        assert_eq!(flow.harness.last_audit()["error"], "email not verified");
+    }
+    // No address to vouch for.
+    idp.set(|b| {
+        b.userinfo = json!({"sub": "user-1"});
+        b.id_token_extra = json!({"email": "", "xms_edov": true, "verified_primary_email": ""});
+    });
+    for claim in ["xms_edov", "verified_primary_email"] {
+        let flow = run_login(
+            &config,
+            &idp,
+            |s| s.verified_email_claim = claim.into(),
+            &[],
+        )
+        .await;
+        assert_eq!(flow.callback.status, 403, "{claim}");
+    }
+}
+
 #[tokio::test]
 async fn discovery_failure_is_fatal_and_config_is_checked() {
     let unreachable = OidcConfig {
@@ -1421,6 +2038,8 @@ async fn discovery_failure_is_fatal_and_config_is_checked() {
         client_secret: String::new(),
         redirect_url: "http://x/auth/callback".into(),
         session_key: String::new(),
+        http_client: None,
+        endpoint_check: None,
     };
     assert!(Oidc::discover(&unreachable).await.is_err());
     let missing = OidcConfig {
@@ -1571,4 +2190,62 @@ async fn a_frontend_on_an_explicit_port_is_same_origin() {
     .session_set_cookie
     .unwrap();
     assert!(session.contains("SameSite=Lax"), "{session}");
+}
+
+/// The state-changing routes `router` in src/app.rs registers, as (method, path).
+fn state_changing_routes() -> Vec<(&'static str, String)> {
+    let source = include_str!("../src/app.rs");
+    let start = source.find("pub fn router(").expect("router");
+    let end = source
+        .find("pub fn metrics_router(")
+        .expect("metrics_router");
+    let mut routes = Vec::new();
+    for chunk in source[start..end].split(".route(").skip(1) {
+        let path = chunk.split('"').nth(1).expect("route path");
+        for (method, call) in [
+            ("POST", "post("),
+            ("PUT", "put("),
+            ("DELETE", "delete("),
+            ("PATCH", "patch("),
+            ("POST", "MethodFilter::POST"),
+            ("PUT", "MethodFilter::PUT"),
+            ("DELETE", "MethodFilter::DELETE"),
+            ("PATCH", "MethodFilter::PATCH"),
+            ("POST", "any("),
+        ] {
+            let called = chunk.match_indices(call).any(|(i, _)| {
+                !chunk[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == ':')
+            });
+            if called {
+                routes.push((method, path.to_owned()));
+            }
+        }
+    }
+    routes
+}
+
+/// `origin_checked_event` names the audit event of a refused cross-origin request.
+/// A state-changing route added without an entry there would go unaudited.
+#[tokio::test]
+async fn every_state_changing_route_audits_a_split_origin_refusal() {
+    let routes = state_changing_routes();
+    assert!(routes.len() >= 9, "{routes:?}");
+    for (method, template) in routes {
+        let path = template.replace("{key}", "0123456789abcdefghijkl");
+        let (harness, _idp) = oidc_harness(|s| {
+            s.frontend_url = "https://app.example.com".into();
+            s.recipient_email_code = true;
+        })
+        .await;
+        let response = harness
+            .send(req(method, &path).header("origin", "https://evil.example.com"))
+            .await;
+        assert_eq!(response.status, 403, "{method} {template}");
+        let events = harness.audit_events();
+        assert_eq!(events.len(), 1, "{method} {template} is not audited");
+        assert_eq!(
+            events[0]["error"], "cross-origin request",
+            "{method} {template}"
+        );
+    }
 }

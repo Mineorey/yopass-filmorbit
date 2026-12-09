@@ -8,6 +8,10 @@ description: Complete reference for all yopass-server CLI flags and environment 
 
 Complete reference for `yopass-server`. All flags can also be set via environment variable.
 
+:::note
+The Go server, published as `jhaals/yopass:go`, is deprecated, and 17.0.0 is its last release. The `jhaals/yopass` image runs the Rust server, which takes the same flags and reads the same data; users must log in again after switching.
+:::
+
 ## Configuration methods
 
 **Flags** take precedence. **Environment variables** are the flag name uppercased with dashes replaced by underscores (e.g. `--max-length` → `MAX_LENGTH`).
@@ -20,7 +24,7 @@ Complete reference for `yopass-server`. All flags can also be set via environmen
 |------|---------|---------|-------------|
 | `--address` | `ADDRESS` | `0.0.0.0` | Listen address |
 | `--port` | `PORT` | `1337` | Listen port |
-| `--log-level` | `LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, `error` |
+| `--log-level` | `LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, `error`. The Rust server also accepts `warning`, `dpanic`, `panic` and `fatal`, and refuses an unknown level at startup |
 | `--metrics-port` | `METRICS_PORT` | `-1` | Port for the Prometheus metrics server. Disabled when `-1` |
 | `--health-check` | `HEALTH_CHECK` | `false` | Check database connectivity and exit |
 | `--asset-path` | `ASSET_PATH` | `public` | Path to the built frontend assets directory |
@@ -33,7 +37,7 @@ Complete reference for `yopass-server`. All flags can also be set via environmen
 |------|---------|---------|-------------|
 | `--database` | `DATABASE` | `memcached` | Storage backend: `memcached` or `redis` |
 | `--memcached` | `MEMCACHED` | `localhost:11211` | Memcached address (`host:port`) |
-| `--redis` | `REDIS` | `redis://localhost:6379/0` | Redis connection URL. Add `?master_name=<name>` to connect through Redis Sentinel, see [Redis Sentinel](./redis-sentinel) |
+| `--redis` | `REDIS` | `redis://localhost:6379/0` | Valkey or Redis connection URL. Add `?master_name=<name>` to connect through Redis Sentinel, see [Redis Sentinel](./redis-sentinel) |
 
 ---
 
@@ -74,9 +78,7 @@ Memcached supports longer durations using absolute timestamps, which Yopass conv
 
 The `--argon2` flag switches the S2K (string-to-key) function used when encrypting secrets from the default iterated SHA-256 to Argon2id, a memory-hard function that better resists GPU-accelerated brute-force attacks. This mostly matters for user-chosen passwords; auto-generated keys are random and already infeasible to brute-force.
 
-When enabled, the server:
-
-- Exposes `ARGON2: true` in the `/config` endpoint, so the web frontend and the [CLI](./cli) encrypt with Argon2
+When enabled, the server exposes `ARGON2: true` in the `/config` endpoint, so the web frontend and the [CLI](./cli) encrypt with Argon2.
 
 ```bash
 yopass-server --argon2
@@ -114,7 +116,7 @@ Content-Security-Policy: ... script-src 'self' 'wasm-unsafe-eval'; ...
 | `--file-store-s3-endpoint` | `FILE_STORE_S3_ENDPOINT` | — | S3-compatible endpoint URL (e.g. MinIO at `http://minio:9000`) |
 | `--file-store-s3-region` | `FILE_STORE_S3_REGION` | `us-east-1` | S3 region |
 | `--cleanup-interval` | `CLEANUP_INTERVAL` | `60` | How often (seconds) the built-in file cleanup runs |
-| `--disable-file-cleanup` | `DISABLE_FILE_CLEANUP` | `false` | Disable the built-in cleanup goroutine (use when relying on S3 lifecycle rules instead) |
+| `--disable-file-cleanup` | `DISABLE_FILE_CLEANUP` | `false` | Disable the built-in cleanup task (use when relying on S3 lifecycle rules instead) |
 
 See [File Storage](./file-storage) for backend setup and S3 lifecycle rule examples.
 
@@ -148,11 +150,15 @@ These are whole-request deadlines, not idle timeouts. Keep the backend port
 private and configure the public ingress with its own body/write timeouts and
 per-client and total connection limits. Set both timeout flags to `0` to disable
 the configurable whole-request read/write deadlines; header and idle timeouts
-remain enabled. With built-in TLS, HTTP/2 connections are also closed if they accept no response bytes for 30 seconds while data is waiting to be sent. This progress limit stays active when both timeout flags are `0`; slow connections that keep accepting bytes remain supported.
+remain enabled. With built-in TLS, HTTP/2 connections are also closed if they accept no response bytes for 30 seconds while data is waiting to be sent. This progress limit stays active when the timeout flags are `0`. A client can also stall a single HTTP/2 response by granting it no flow-control window while the connection keeps accepting data. The Rust server resets that response's stream when none of its data was written for 30 seconds, whatever the timeout flags. The Go server does so only with `--request-timeout 0`, and then needs each response to accept at least 32 KiB every 30 seconds. The Rust server starts an ordinary response's `--request-timeout` deadline once its handler returns. Error replies that the HTTP/2 layer sends before any handler runs are not covered when both flags are `0`.
 
-Application and metrics request headers are limited to 16 KiB, with Go's
-protocol-specific accounting and allowances. This also limits HTTP/2 headers
-after decompression. Oversized headers are rejected before reaching handlers.
+Request headers on the application and metrics ports are limited to 16 KiB per
+request. For HTTP/2 the limit applies after decompression. Oversized headers are
+rejected before reaching handlers.
+
+With built-in TLS, incoming HTTP/2 frames are limited to 16 KiB, the protocol's
+default; a connection that sends a frame declaring a larger payload is closed
+with `FRAME_SIZE_ERROR`.
 
 ---
 
@@ -161,7 +167,7 @@ after decompression. Oversized headers are rejected before reaching handlers.
 | Flag | Env var | Default | Description |
 |------|---------|---------|-------------|
 | `--read-only` | `READ_ONLY` | `false` | Disable secret creation endpoints. Retrieval and deletion remain active |
-| `--disable-features` | `DISABLE_FEATURES` | `false` | Hide the features section on the homepage |
+| `--disable-features` | `DISABLE_FEATURES` | `false` | Hide the help page and its link in the navigation bar |
 | `--disable-one-click-link` | `DISABLE_ONE_CLICK_LINK` | `false` | Hide the combined link containing the decryption key on text and file result pages. The short link and key remain available to share separately. This controls the UI only; existing combined links still work |
 | `--no-theme-switcher` | `NO_THEME_SWITCHER` | `false` | Hide the theme switcher and always use the light theme, ignoring browser and saved dark-mode preferences |
 | `--no-language-switcher` | `NO_LANGUAGE_SWITCHER` | `false` | Hide the language switcher in the navigation bar |
@@ -177,7 +183,7 @@ See [Read-Only Mode](./read-only-mode) for split-instance deployments.
 
 | Flag | Env var | Default | Description |
 |------|---------|---------|-------------|
-| `--license-key` | `LICENSE_KEY` | — | License key that unlocks OIDC authentication, theming, audit logging, and file sizes above 1 MB |
+| `--license-key` | `LICENSE_KEY` | — | License key that unlocks OIDC authentication, theming, audit logging, secret requests, read receipts, webhooks, email notifications, and file sizes above 1 MB |
 
 ### Expiry behavior
 
@@ -185,9 +191,9 @@ The expiry timestamp is checked continuously at runtime, not just at startup, so
 
 When the license expires — whether at runtime or on a restart with an expired key:
 
-- **Disabled**: creating new secret requests, read receipts on new secrets, custom theming/branding/logo, file uploads above the 1 MB cap, audit logging, webhooks, and new OIDC logins.
+- **Disabled**: creating new secret requests, read receipts on new secrets, custom theming/branding/logo, file uploads above the 1 MB cap, audit logging, webhooks, email notifications, and new OIDC logins.
 - **Kept working, by design**: existing OIDC sessions and `requireAuth` enforcement stay fully active so secrets created with authentication required remain protected *and* accessible to already-authenticated users — an expiring license never weakens access control or strands data. Already-issued secret requests can still be viewed, fulfilled, and retrieved until their original expiration.
-- **Startup without any license key**: the server refuses to start with `--oidc-issuer`, `--audit-log`, or `--webhook-url` configured. This catches misconfiguration — providing these flags without ever having a license is an error, not a degradation.
+- **Startup without any license key**: the server refuses to start with `--oidc-issuer`, `--audit-log`, `--webhook-url`, or `--smtp-host` configured. This catches misconfiguration — providing these flags without ever having a license is an error, not a degradation.
 
 ---
 
@@ -203,7 +209,8 @@ When the license expires — whether at runtime or on a restart with an expired 
 | `--require-auth-all` | `REQUIRE_AUTH_ALL` | `false` | Require authentication for every user operation (creating, opening, deleting, read receipts, managing secret requests) except providing a secret for a secret request. Implies `--require-auth` |
 | `--api-token` | `API_TOKEN` | — | Static bearer token(s) letting machine clients create secrets when `--require-auth` or `--require-auth-all` is set, formatted as `name:secret` (comma-separated for multiple) |
 | `--oidc-allowed-domains` | `OIDC_ALLOWED_DOMAINS` | — | Comma-separated email domains allowed to log in (e.g. `corp.example.com,example.com`) |
-| `--oidc-require-verified-email` | `OIDC_REQUIRE_VERIFIED_EMAIL` | `true` | Require `email_verified: true` for new OIDC logins. Set to `false` only when the provider controls email assertions and application access; domain restrictions still apply. |
+| `--oidc-verified-email-claim` | `OIDC_VERIFIED_EMAIL_CLAIM` | — | ID token claim that also counts as a verified email, for providers that do not send `email_verified`. For [Microsoft Entra ID](openid-connect#microsoft-entra-id), `xms_edov`. |
+| `--oidc-require-verified-email` | `OIDC_REQUIRE_VERIFIED_EMAIL` | `true` | Require `email_verified: true` for new OIDC logins. Set to `false` only when the provider controls email assertions and application access; domain restrictions still apply. Cannot be combined with [restricted recipients](restricted-recipients), which rely on verified addresses. |
 | `--oidc-session-key` | `OIDC_SESSION_KEY` | — | Optional 64-byte hex-encoded session key for sharing sessions across instances; an invalid nonempty key prevents startup. Generate with `openssl rand -hex 64` |
 | `--frontend-url` | `FRONTEND_URL` | — | Frontend base URL for post-login redirect in split-origin (OIDC + separate frontend) deployments |
 
@@ -218,8 +225,8 @@ See [OpenID Connect](./openid-connect) for provider-specific setup and multi-ins
 | `--app-name` | `APP_NAME` | — | Custom application name shown in the UI (default: Yopass) |
 | `--hide-app-name` | `HIDE_APP_NAME` | `false` | Hide the application name in the navbar while keeping the logo; does not change the browser tab title |
 | `--logo-url` | `LOGO_URL` | — | URL to a custom logo image (e.g. `/mylogo.svg` for a file in the `public/` directory, or an external CDN URL) |
-| `--theme-light` | `THEME_LIGHT` | `emerald` | DaisyUI theme name for light mode |
-| `--theme-dark` | `THEME_DARK` | `dim` | DaisyUI theme name for dark mode |
+| `--theme-light` | `THEME_LIGHT` | `light` | DaisyUI theme name for light mode |
+| `--theme-dark` | `THEME_DARK` | `dark` | DaisyUI theme name for dark mode |
 | `--theme-custom-light` | `THEME_CUSTOM_LIGHT` | — | JSON object of CSS variables for a fully custom light theme (keys must start with `--`; only `--color-*` is officially supported, see [theming docs](./theming.md)) |
 | `--theme-custom-dark` | `THEME_CUSTOM_DARK` | — | JSON object of CSS variables for a fully custom dark theme (keys must start with `--`; only `--color-*` is officially supported, see [theming docs](./theming.md)) |
 
@@ -245,7 +252,7 @@ Secret requests are enabled automatically with a valid license key.
 | Flag | Env var | Default | Description |
 |------|---------|---------|-------------|
 | `--disable-secret-requests` | `DISABLE_SECRET_REQUESTS` | `false` | Disable the secret request feature |
-| `--max-request-note-length` | `MAX_REQUEST_NOTE_LENGTH` | `1000` | Max characters in the optional plaintext note on a secret request (`0` disables notes, max `10000`) |
+| `--max-request-note-length` | `MAX_REQUEST_NOTE_LENGTH` | `1000` | Max characters in the optional note on a secret request (`0` disables notes, max `10000`). The note is encrypted by the client |
 
 See [Secret Requests](./secret-requests) for the full flow, security model, and REST API.
 
@@ -261,5 +268,22 @@ Read receipts are enabled automatically with a valid license key; webhooks requi
 | `--webhook-secret` | `WEBHOOK_SECRET` | — | HMAC-SHA256 signing key for webhook payloads |
 | `--default-read-receipt` | `DEFAULT_READ_RECEIPT` | `false` | Check Read receipt by default on the text and file forms when read receipts are enabled; users can uncheck it |
 | `--disable-read-receipts` | `DISABLE_READ_RECEIPTS` | `false` | Disable the read receipt feature |
+| `--restricted-recipients` | `RESTRICTED_RECIPIENTS` | `false` | Let signed-in senders [restrict a secret to one recipient](restricted-recipients). Requires OIDC with verified addresses, `--oidc-session-key` and a license. Existing restricted secrets stay restricted when it is turned off |
+| `--recipient-email-code` | `RECIPIENT_EMAIL_CODE` | `false` | Let a recipient outside `--oidc-allowed-domains` open a restricted secret with an [emailed code](restricted-recipients#emailed-codes). Requires `--restricted-recipients`, `--smtp-host`, `--oidc-allowed-domains` and a license |
 
 See [Webhooks](./webhooks) for payload format and signature verification, and [Read Receipts](./read-receipts) for the per-secret "was it opened?" flow.
+
+---
+
+## Email Notifications *(requires license key, OIDC and `--oidc-session-key`)*
+
+| Flag | Env var | Default | Description |
+|------|---------|---------|-------------|
+| `--smtp-host` | `SMTP_HOST` | — | SMTP server; setting it lets signed-in users be emailed when their secret is opened or their request is fulfilled |
+| `--smtp-port` | `SMTP_PORT` | by TLS mode | SMTP port (`587` for `starttls`, `465` for `implicit`, `25` for `none`) |
+| `--smtp-user` | `SMTP_USER` | — | SMTP username |
+| `--smtp-password` | `SMTP_PASSWORD` | — | SMTP password |
+| `--smtp-from` | `SMTP_FROM` | — | Sender address, required with `--smtp-host` |
+| `--smtp-tls` | `SMTP_TLS` | `starttls` | `starttls`, `implicit` or `none` (plaintext, for a trusted local relay) |
+
+See [Email Notifications](./email-notifications).

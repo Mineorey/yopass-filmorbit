@@ -2,10 +2,11 @@ import { useState } from 'react';
 import { useForm, useWatch } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
 import { encryptMessage } from '@shared/lib/crypto';
-import { postSecret } from '@shared/lib/api';
+import { errorKey, postSecret } from '@shared/lib/api';
 import { saveNewReceipt } from '@shared/lib/receiptStore';
 import {
   expirationForSubmission,
+  deletionTime,
   initialExpiration,
   validExpiration,
 } from '@shared/lib/expiration';
@@ -26,6 +27,7 @@ export default function CreateSecret() {
   const {
     readReceipt,
     setReadReceipt,
+    emailNotify,
     oneTime,
     setOneTime,
     result,
@@ -33,6 +35,7 @@ export default function CreateSecret() {
     getPassword,
     isCustomPassword,
     handleAccessDenied,
+    recipient,
   } = useSecretForm();
 
   type Secret = {
@@ -86,19 +89,29 @@ export default function CreateSecret() {
             max: config.MAX_EXPIRATION + 's',
           }),
         );
-      const { data, status, message } = await postSecret(
+      // Taken before the request so a slow upload does not shift it.
+      const expiresAt = deletionTime(ttl);
+      const created = await postSecret(
         {
           expiration: ttl,
           message: encryptedMessage,
           one_time: config.FORCE_ONETIME_SECRETS || oneTime,
-          require_auth: requireAuth,
+          require_auth: requireAuth || !!recipient.address,
+          recipient: recipient.address || undefined,
           receipt: config.READ_RECEIPTS && readReceipt,
+          notify: emailNotify.enabled || undefined,
+          label: (emailNotify.enabled && emailNotify.label.trim()) || undefined,
         },
         config.OIDC_ENABLED,
       );
-      if (handleAccessDenied(status, message)) return;
+      const { data, status } = created;
+      if (handleAccessDenied(status, created.message)) return;
       if (status !== 200 || !data) {
-        setError('secret', { type: 'submit', message });
+        const key = errorKey(created);
+        setError('secret', {
+          type: 'submit',
+          message: key ? t(key) : created.message,
+        });
       } else {
         setReceiptToken(data.receipt_token);
         if (data.receipt_token) {
@@ -116,6 +129,7 @@ export default function CreateSecret() {
           password: pw,
           uuid: data.message,
           customPassword: isCustomPassword(),
+          expiresAt,
         });
       }
     } catch (error) {
@@ -133,6 +147,7 @@ export default function CreateSecret() {
         uuid={result.uuid}
         prefix="s"
         customPassword={result.customPassword}
+        expiresAt={result.expiresAt}
         oneTime={config.FORCE_ONETIME_SECRETS || oneTime}
         receiptToken={receiptToken}
       />
@@ -181,7 +196,7 @@ export default function CreateSecret() {
             id="secret"
             dir="ltr"
             {...register('secret')}
-            className="content-input textarea textarea-bordered w-full min-h-[140px] text-base p-4 resize-y focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 bg-base-100"
+            className="content-input textarea textarea-bordered w-full min-h-[140px] font-mono text-base p-4 resize-y focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 bg-base-100"
             placeholder={t('create.inputSecretPlaceholder')}
             rows={4}
           />
@@ -197,6 +212,8 @@ export default function CreateSecret() {
           setRequireAuth={setRequireAuth}
           readReceipt={readReceipt}
           setReadReceipt={setReadReceipt}
+          emailNotify={emailNotify}
+          recipient={recipient}
         />
 
         <div className="form-control mt-8">

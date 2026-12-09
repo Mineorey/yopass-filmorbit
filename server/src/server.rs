@@ -12,6 +12,7 @@ use crate::files::database::DatabaseFileStore;
 use crate::files::disk::DiskFileStore;
 use crate::files::s3::S3FileStore;
 use crate::license::License;
+use crate::mail::{MailConfig, Mailer};
 use crate::serve::{self, Limits};
 use crate::webhook::{WebhookConfig, WebhookNotifier};
 use std::future::Future;
@@ -129,6 +130,11 @@ pub async fn run_with_license(
     let license_provided = license.currently_valid() || license.expired();
     let mut app = App::new(settings, db, files);
     app.license = license.clone();
+    // As the Go server, any configured key is tracked and a rejected one reads 0.
+    // A verified license counts too, since embedders pass one without a key.
+    if !config.license_key.is_empty() || license.expires_at.is_some() {
+        app.metrics.track_license(license.clone());
+    }
     if config.audit_log {
         let path = (!config.audit_log_file.is_empty()).then_some(config.audit_log_file.as_str());
         let logger = AuditLogger::open(path)
@@ -144,6 +150,8 @@ pub async fn run_with_license(
             client_secret: config.oidc_client_secret.clone(),
             redirect_url: config.oidc_redirect_url.clone(),
             session_key: config.oidc_session_key.clone(),
+            http_client: None,
+            endpoint_check: None,
         })
         .await?;
         app.oidc = Some(oidc);
@@ -151,6 +159,14 @@ pub async fn run_with_license(
             &config.oidc_session_key,
             "yopass-session",
         ));
+        // A random key would make every restricted secret unopenable after a
+        // restart, so the feature needs the fixed one.
+        if !config.oidc_session_key.is_empty() {
+            app.recipients = Some(CookieCodec::derive(
+                &config.oidc_session_key,
+                "yopass-recipient",
+            ));
+        }
         tracing::info!(
             require_auth = config.creation_requires_auth(),
             require_auth_all = config.require_auth_all,
@@ -186,6 +202,31 @@ pub async fn run_with_license(
         )?;
         app.webhooks = Some(notifier);
     }
+    if !config.smtp_host.is_empty() {
+        let mailer = Mailer::start(
+            MailConfig {
+                port: config.smtp_port,
+                username: config.smtp_user.clone(),
+                password: config.smtp_password.clone(),
+                tls: config.smtp_tls,
+                app_name: app.settings.app_name.clone(),
+                // The creator signs in on the frontend, which in a split
+                // deployment is not the public instance that serves links.
+                public_url: [&app.settings.frontend_url, &app.settings.public_url]
+                    .into_iter()
+                    .find(|url| !url.is_empty())
+                    .cloned()
+                    .unwrap_or_default(),
+                ..MailConfig::new(
+                    config.smtp_host.clone(),
+                    config.smtp_from.clone(),
+                    CookieCodec::derive(&config.oidc_session_key, "yopass-notify"),
+                )
+            },
+            Some(&app.metrics.registry),
+        )?;
+        app.mail = Some(mailer);
+    }
 
     if let (Some((kind, sweep)), false) = (sweeper, config.disable_file_cleanup) {
         tracing::info!(
@@ -203,7 +244,7 @@ pub async fn run_with_license(
     }
 
     let app = Arc::new(app);
-    tracing::info!(address = %format!("{host}:{}", config.port), asset_path = app.settings.asset_path, "Starting yopass-next server");
+    tracing::info!(address = %format!("{host}:{}", config.port), asset_path = app.settings.asset_path, "Starting yopass server");
     if let Some((metrics_listener, port)) = metrics_listener {
         tracing::info!(port, "Starting yopass metrics server");
         background.spawn(serve::serve(
@@ -212,6 +253,7 @@ pub async fn run_with_license(
             tls.clone(),
             Limits {
                 max_connections: serve::METRICS_CONNECTIONS,
+                response: Some(serve::METRICS_RESPONSE_TIMEOUT),
                 ..Limits::default()
             },
             stop.clone(),
@@ -224,6 +266,7 @@ pub async fn run_with_license(
         tls,
         Limits {
             max_connections: serve::connection_cap(),
+            response: app.settings.request_timeout,
             ..Limits::default()
         },
         stop.clone(),
@@ -244,6 +287,9 @@ pub async fn run_with_license(
     let _ = tokio::time::timeout_at(deadline, app.tasks.wait()).await;
     if let Some(webhooks) = &app.webhooks {
         let _ = tokio::time::timeout_at(deadline, webhooks.stop()).await;
+    }
+    if let Some(mail) = &app.mail {
+        let _ = tokio::time::timeout_at(deadline, mail.stop()).await;
     }
     tracing::info!("Server shut down");
     Ok(())

@@ -26,21 +26,14 @@ Metrics are served at `http://host:9090/metrics`. The metrics endpoint is intent
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `yopass_http_requests_total` | Counter | Total HTTP requests, labeled by `handler`, `method`, and `code` |
-| `yopass_http_request_duration_seconds` | Histogram | Request latency in seconds, labeled by `handler` and `method` |
+| `yopass_http_requests_total` | Counter | Total HTTP requests, labeled by `method`, `path`, and `code` |
+| `yopass_http_request_duration_seconds` | Histogram | Request latency in seconds, labeled by `method` and `path` |
 
-Handler labels correspond to the route name (e.g. `create_secret`, `get_secret`, `create_file`, `get_file`, `config`, `health`).
-
-### Go runtime metrics
-
-| Metric prefix | Description |
-|---------------|-------------|
-| `go_gc_*` | Garbage collection statistics |
-| `go_goroutines` | Number of goroutines |
-| `go_memstats_*` | Memory allocator statistics |
-| `go_threads` | OS thread count |
+The `path` label is the route template, never the raw URL, so secret IDs do not end up in metrics (e.g. `/create/secret`, `/secret/:key`, `/file/:key`, `/config`). Requests that match no API route, such as frontend assets, are counted under `/`.
 
 ### Process metrics
+
+Available on Linux, which includes the Docker image.
 
 | Metric prefix | Description |
 |---------------|-------------|
@@ -64,6 +57,16 @@ When `--webhook-url` is configured (see [Webhooks](webhooks)), deliveries are co
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `yopass_webhook_deliveries_total` | Counter | `event`, `outcome` | Webhook deliveries by event name and outcome (`delivered`, `failed`, `dropped`) |
+
+### Email metrics
+
+When `--smtp-host` is configured (see [Email Notifications](email-notifications)), notification mails are counted:
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `yopass_email_deliveries_total` | Counter | `event`, `outcome` | Mails by event name (`secret.viewed`, `request.fulfilled`, `recipient.code`) and outcome |
+
+Outcomes: `delivered` means the mail server accepted the mail. `failed` means delivery was given up on: the server refused it, could not be reached after the retries, or did not answer in time. `dropped` means no delivery was completed or tried: the queue was full, the stored address could not be read, or the server was shutting down.
 
 ---
 
@@ -99,13 +102,15 @@ services:
       - "1337:1337"
       - "9090:9090"   # metrics — restrict this in production
     environment:
-      MEMCACHED: memcached:11211
+      DATABASE: redis
+      REDIS: redis://valkey:6379/0
       METRICS_PORT: "9090"
     depends_on:
-      - memcached
+      - valkey
 
-  memcached:
-    image: memcached
+  valkey:
+    image: valkey/valkey:8-alpine
+    command: valkey-server --save "" --appendonly no
 
   prometheus:
     image: prom/prometheus
@@ -146,20 +151,20 @@ groups:
       - alert: YopassHighLatency
         expr: |
           histogram_quantile(0.95,
-            sum by (le, handler) (rate(yopass_http_request_duration_seconds_bucket[5m]))
+            sum by (le, path) (rate(yopass_http_request_duration_seconds_bucket[5m]))
           ) > 2
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "Yopass p95 latency above 2s on {{ $labels.handler }}"
+          summary: "Yopass p95 latency above 2s on {{ $labels.path }}"
 
       - alert: YopassLicenseExpiringSoon
         expr: yopass_license_days_until_expiry < 14
         labels:
           severity: warning
         annotations:
-          summary: "Yopass license expires in {{ $value | humanizeDuration }}"
+          summary: "Yopass license expires in {{ $value | printf \"%.0f\" }} days"
 
       - alert: YopassLicenseExpired
         expr: yopass_license_days_until_expiry < 0
@@ -177,22 +182,17 @@ A minimal dashboard query set for the Grafana UI:
 
 **Request rate (per second):**
 ```
-sum(rate(yopass_http_requests_total[1m])) by (handler)
+sum(rate(yopass_http_requests_total[1m])) by (path)
 ```
 
 **Error rate:**
 ```
-sum(rate(yopass_http_requests_total{code=~"5.."}[1m])) by (handler)
+sum(rate(yopass_http_requests_total{code=~"5.."}[1m])) by (path)
 ```
 
 **p95 latency:**
 ```
-histogram_quantile(0.95, sum(rate(yopass_http_request_duration_seconds_bucket[5m])) by (le, handler))
-```
-
-**Active goroutines:**
-```
-go_goroutines{job="yopass"}
+histogram_quantile(0.95, sum(rate(yopass_http_request_duration_seconds_bucket[5m])) by (le, path))
 ```
 
 **Memory usage:**
@@ -212,10 +212,10 @@ ufw allow from 10.0.0.0/8 to any port 9090
 ufw deny 9090
 ```
 
-**Nginx basic auth in front of metrics:**
+**Nginx basic auth in front of metrics.** Nginx listens on its own port, since Yopass already holds 9090. Point Prometheus at 9091 with the credentials, and keep 9090 closed to everything but Nginx, or clients can skip the password by scraping it directly:
 ```nginx
 server {
-    listen 9090;
+    listen 9091;
     location /metrics {
         auth_basic "Prometheus";
         auth_basic_user_file /etc/nginx/.htpasswd;

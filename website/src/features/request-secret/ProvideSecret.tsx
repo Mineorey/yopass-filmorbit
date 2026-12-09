@@ -1,3 +1,4 @@
+import ShownText from '@shared/components/ShownText';
 import { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
@@ -8,6 +9,7 @@ import {
   type SecretRequestInfo,
 } from '@shared/lib/api';
 import {
+  decryptMessage,
   encryptFileWithPublicKey,
   encryptWithPublicKey,
   publicKeyFingerprint,
@@ -15,8 +17,9 @@ import {
 import { parseSize } from '@shared/lib/parseSize';
 import { useConfig } from '@shared/hooks/useConfig';
 import { shortFingerprint } from './requestLink';
-import { safeFilename } from '@shared/lib/safeFilename';
+import { MAX_LABEL_LENGTH } from '@shared/lib/requestStore';
 import { CheckCircleIcon, WarningIcon } from '@shared/components/icons';
+import { FileDropzone } from '@shared/components/FileDropzone';
 
 type PageState =
   | 'loading'
@@ -24,7 +27,24 @@ type PageState =
   | 'submitted'
   | 'alreadyFulfilled'
   | 'notFound'
-  | 'integrityError';
+  | 'integrityError'
+  | 'incompleteLink';
+
+// The label and note are encrypted with a key only the link carries. With a
+// key in the link, anything the server returns must decrypt with it, so the
+// server cannot swap in text of its own. Without one, only the plaintext of
+// a request made before they were encrypted is shown.
+async function readRequestText(text: string | undefined, labelKey?: string) {
+  if (!text) return '';
+  if (!labelKey) {
+    // Anywhere, not only first: a server could put text before the armor.
+    if (text.includes('-----BEGIN PGP MESSAGE-----')) {
+      throw new Error('label key missing from the link');
+    }
+    return text;
+  }
+  return (await decryptMessage(text, labelKey, 'utf8')).data as string;
+}
 
 // Full class names so Tailwind finds them; every colour is a theme token.
 const TONES = {
@@ -34,20 +54,23 @@ const TONES = {
 };
 
 export default function ProvideSecret() {
-  const { key, fp } = useParams();
-  return <ProvideSecretForm key={`${key}/${fp}`} />;
+  const { key, fp, labelKey } = useParams();
+  return <ProvideSecretForm key={`${key}/${fp}/${labelKey}`} />;
 }
 
 function ProvideSecretForm() {
   const { t } = useTranslation();
   const config = useConfig();
-  const { key, fp } = useParams<{ key: string; fp?: string }>();
+  const { key, fp, labelKey } = useParams<{
+    key: string;
+    fp?: string;
+    labelKey?: string;
+  }>();
   const [pageState, setPageState] = useState<PageState>('loading');
   const [request, setRequest] = useState<SecretRequestInfo | null>(null);
   const [mode, setMode] = useState<RequestSecretKind>('text');
   const [secret, setSecret] = useState('');
   const [file, setFile] = useState<File | null>(null);
-  const [dragActive, setDragActive] = useState(false);
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -88,14 +111,28 @@ function ProvideSecretForm() {
         setPageState('integrityError');
         return;
       }
-      setRequest(data);
+      try {
+        // A compressed ciphertext can hold far more than the server's caps
+        // allow for: the label is cut here and ShownText bounds the note.
+        const label = await readRequestText(data.label, labelKey);
+        const note = await readRequestText(data.note, labelKey);
+        if (cancelled) return;
+        setRequest({
+          ...data,
+          label: label.slice(0, MAX_LABEL_LENGTH),
+          note,
+        });
+      } catch {
+        if (!cancelled) setPageState('incompleteLink');
+        return;
+      }
       setPageState('ready');
     }
     load();
     return () => {
       cancelled = true;
     };
-  }, [key, fp]);
+  }, [key, fp, labelKey]);
 
   // File responses have their own server-side limit; fall back to the regular
   // upload limit when talking to a server that predates it.
@@ -191,6 +228,12 @@ function ProvideSecretForm() {
         tone: 'error',
         Icon: WarningIcon,
       },
+      incompleteLink: {
+        title: t('request.provideIncompleteTitle'),
+        subtitle: t('request.provideIncompleteSubtitle'),
+        tone: 'error',
+        Icon: WarningIcon,
+      },
     };
     const msg = messages[pageState];
     const tone = TONES[msg.tone];
@@ -244,7 +287,7 @@ function ProvideSecretForm() {
             {t('request.provideNoteTitle')}
           </div>
           <p dir="ltr" className="text-sm whitespace-pre-wrap break-words">
-            {request.note}
+            <ShownText text={request.note} />
           </p>
         </div>
       )}
@@ -288,7 +331,7 @@ function ProvideSecretForm() {
             <textarea
               id="provide-secret"
               dir="ltr"
-              className="content-input textarea textarea-bordered w-full min-h-[140px] text-base p-4 resize-y focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 bg-base-100"
+              className="content-input textarea textarea-bordered w-full min-h-[140px] font-mono text-base p-4 resize-y focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 bg-base-100"
               value={secret}
               onChange={e => setSecret(e.target.value)}
               placeholder={t('request.provideInputPlaceholder')}
@@ -296,70 +339,17 @@ function ProvideSecretForm() {
             />
           </div>
         ) : (
-          <div
-            className={`border-2 border-dashed rounded-xl p-8 text-center transition-colors ${
-              dragActive
-                ? 'border-primary bg-base-200'
-                : 'border-base-300 bg-base-100'
-            }`}
-            onDragOver={e => {
-              e.preventDefault();
-              setDragActive(true);
+          <FileDropzone
+            id="provide-file-input"
+            file={file}
+            onSelect={selectFile}
+            onRemove={() => {
+              setFile(null);
+              setError('');
             }}
-            onDragLeave={e => {
-              e.preventDefault();
-              setDragActive(false);
-            }}
-            onDrop={e => {
-              e.preventDefault();
-              setDragActive(false);
-              const f = e.dataTransfer.files?.[0];
-              if (f) selectFile(f);
-            }}
-          >
-            <input
-              type="file"
-              className="hidden"
-              id="provide-file-input"
-              onChange={e => {
-                const f = e.target.files?.[0];
-                if (f) selectFile(f);
-              }}
-            />
-            <label
-              htmlFor="provide-file-input"
-              className="cursor-pointer block"
-            >
-              <div className="flex flex-col items-center">
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  fill="none"
-                  viewBox="0 0 24 24"
-                  strokeWidth={1.5}
-                  stroke="currentColor"
-                  className="w-14 h-14 text-base-content/60"
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    d="M9 8.25H7.5a2.25 2.25 0 0 0-2.25 2.25v9a2.25 2.25 0 0 0 2.25 2.25h9a2.25 2.25 0 0 0 2.25-2.25v-9a2.25 2.25 0 0 0-2.25-2.25H15m0-3-3-3m0 0-3 3m3-3V15"
-                  />
-                </svg>
-                <div className="mt-2 font-semibold">
-                  {file ? (
-                    <bdi dir="ltr">{safeFilename(file.name)}</bdi>
-                  ) : (
-                    t('upload.dragDropText')
-                  )}
-                </div>
-                {maxFileSize && (
-                  <div className="text-sm text-base-content/60">
-                    {t('upload.maxFileSize', { size: maxFileSize })}
-                  </div>
-                )}
-              </div>
-            </label>
-          </div>
+            maxFileSize={maxFileSize}
+            disabled={submitting}
+          />
         )}
         <div className="form-control mt-8">
           <button

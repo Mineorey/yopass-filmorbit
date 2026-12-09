@@ -160,6 +160,7 @@ test.describe('Create Secret', () => {
     // doesn't sync properly when using .uncheck(). This is a known browser-specific limitation.
     if (browserName !== 'webkit') {
       expect(lastRequest?.payload.one_time).toBe(false);
+      await expect(page.getByText('Merke:')).toHaveCount(0);
     }
   });
 
@@ -223,6 +224,13 @@ test.describe('Create Secret', () => {
       testSecrets.simple.message,
     );
     await page.click('button[type="submit"]');
+
+    // One-time is the default, so the sender is told not to open it
+    await expect(
+      page
+        .getByRole('note')
+        .getByText('Der Link funktioniert nur ein einziges Mal'),
+    ).toBeVisible();
 
     // Should have copy buttons for different link types
     await expect(

@@ -3,12 +3,16 @@
 use crate::app::App;
 use crate::audit::{Auditor, Fields};
 use crate::db::{Abort, Secret};
-use crate::handlers::{client_ip, found, is_secure, json_error, json_ok, no_store, request_host};
+use crate::handlers::{
+    Key as PathKey, auditor, client_ip, found, is_secure, json_error, json_ok, no_store,
+    request_host,
+};
+use crate::lifecycle::Kind;
 use crate::util::{constant_time_digest_eq, now_unix, random_hex, random_key, random_nonce};
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce as GcmNonce};
 use axum::extract::rejection::QueryRejection;
-use axum::extract::{Query, Request, State};
+use axum::extract::{FromRequestParts, MatchedPath, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, COOKIE, ORIGIN, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, request::Parts};
 use axum::middleware::Next;
@@ -29,18 +33,34 @@ use openidconnect::{
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
 pub const SESSION_COOKIE: &str = "yopass_session";
+/// The session cookie's name whenever the cookie is `Secure`. Browsers only accept a
+/// `__Host-` cookie from the host itself (`Secure`, `Path=/`, no `Domain`). Any other
+/// name can also be set by every other host of the same site, for the parent domain
+/// and with a longer path so that it is sent ahead of the real session cookie.
+pub const HOST_SESSION_COOKIE: &str = "__Host-yopass_session";
 const FLOW_COOKIE: &str = "yopass_oidc_flow";
 pub const SESSION_MAX_AGE: i64 = 24 * 3600;
 const FLOW_MAX_AGE: i64 = 600;
 /// Keeps logged-out session IDs out of reach of the /secret/{key} routes.
 pub const REVOKED_SESSION_PREFIX: &str = "session-revoked/";
 const MIN_API_TOKEN_LENGTH: usize = 16;
-const MAX_USERINFO_BYTES: usize = 1 << 20;
+const MAX_OIDC_RESPONSE_BYTES: usize = 1 << 20;
+/// Callbacks talking to the provider at once. Anyone can get a flow cookie and
+/// each exchange holds a provider connection, so this must fit the descriptors
+/// `serve::RESERVED_FDS` keeps back.
+const MAX_PROVIDER_EXCHANGES: usize = 32;
+/// Callbacks waiting for an exchange slot; beyond this they are refused.
+const MAX_WAITING_EXCHANGES: usize = 1024;
+/// How long a callback waits for an exchange slot before it is refused.
+const EXCHANGE_WAIT: Duration = Duration::from_secs(10);
+/// Provider connections kept open for the next login.
+const MAX_IDLE_PROVIDER_CONNECTIONS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
@@ -50,6 +70,17 @@ pub struct Session {
     pub sub: String,
     pub email: String,
     pub name: String,
+    /// Whether the identity provider vouched for `email` at login. Sessions
+    /// from before this field existed, and API tokens, count as unverified.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub email_verified: bool,
+    /// Marks an API-token identity. Never serialized, so a cookie cannot carry it.
+    #[serde(skip)]
+    pub api_token: bool,
+    /// Marks a recipient who proved `email` with an emailed code. Such a
+    /// session opens one restricted secret and nothing else. Never serialized.
+    #[serde(skip)]
+    pub email_code: bool,
 }
 
 /// A named static bearer token. Only a SHA-256 digest of the secret is kept.
@@ -177,11 +208,125 @@ impl CookieCodec {
     }
 }
 
+/// The access method of a restricted secret opened by an OIDC sign-in.
+pub const ACCESS_METHOD_OIDC: &str = "oidc";
+/// The access method of a restricted secret opened with an emailed code.
+pub const ACCESS_METHOD_EMAIL_CODE: &str = "email_code";
+
+/// How long a verified code lets its recipient open the secret.
+pub const GRANT_TTL: i64 = 900;
+/// Path-scoped, so a grant for one secret does not overwrite another's; the
+/// `__Host-` prefix would demand `Path=/`.
+const GRANT_COOKIE: &str = "yopass_code_grant";
+const SECURE_GRANT_COOKIE: &str = "__Secure-yopass_code_grant";
+
+impl Session {
+    /// How this identity proved its address when it opens a restricted secret.
+    pub fn access_method(&self) -> &'static str {
+        if self.email_code {
+            ACCESS_METHOD_EMAIL_CODE
+        } else {
+            ACCESS_METHOD_OIDC
+        }
+    }
+}
+
+/// How long a value sealed next to a record outlives the record's own lifetime:
+/// a file's lifetime only starts once its upload is stored.
+pub const SEAL_MARGIN: i64 = 86400;
+
+/// What a record says about who may open it.
+pub enum Recipients {
+    Anyone,
+    Restricted(Restriction),
+    /// Restricted, but this instance cannot read to whom, after a session key
+    /// change or without OIDC. Nobody may open it.
+    Unreadable,
+}
+
+/// Who may open a restricted secret: its recipient and its creator. Each is
+/// bound to one identity provider account (`sub`), so a second account that
+/// merely claims the same address is refused.
+#[derive(Serialize, Deserialize)]
+pub struct Restriction {
+    pub recipient: String,
+    /// The account that first opened a multi-view secret as its recipient.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub recipient_sub: String,
+    /// Empty when an API token created the secret.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub creator: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub creator_sub: String,
+    /// The record's deadline, kept when the recipient is bound later.
+    #[serde(default)]
+    pub expires_at: i64,
+}
+
+impl Restriction {
+    pub fn permits(&self, session: &Session) -> bool {
+        self.is_recipient(session) || self.is_creator(session)
+    }
+
+    /// A code proves the mailbox itself, so it is not held to the account an
+    /// earlier sign-in bound.
+    fn is_recipient(&self, session: &Session) -> bool {
+        self.has_recipient_address(session)
+            && (session.email_code
+                || self.recipient_sub.is_empty()
+                || self.recipient_sub == session.sub)
+    }
+
+    fn has_recipient_address(&self, session: &Session) -> bool {
+        self.recipient.eq_ignore_ascii_case(&session.email)
+    }
+
+    pub fn is_creator(&self, session: &Session) -> bool {
+        !session.email_code
+            && !self.creator.is_empty()
+            && self.creator.eq_ignore_ascii_case(&session.email)
+            && self.creator_sub == session.sub
+    }
+
+    /// Whether `session` opens as a recipient not yet bound to an account.
+    pub fn needs_binding(&self, session: &Session) -> bool {
+        !session.email_code && self.recipient_sub.is_empty() && self.has_recipient_address(session)
+    }
+}
+
+/// Binds a sealed restriction to its record, so it cannot be moved to another one.
+fn restriction_name(db_key: &str) -> String {
+    format!("recipient/{db_key}")
+}
+
+fn grant_name(db_key: &str) -> String {
+    format!("grant/{db_key}")
+}
+
+fn grant_cookie_name(secure: bool) -> &'static str {
+    if secure {
+        SECURE_GRANT_COOKIE
+    } else {
+        GRANT_COOKIE
+    }
+}
+
+fn viewer_name(id: &str) -> String {
+    format!("viewer/{id}")
+}
+
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get_all(COOKIE)
         .iter()
-        .filter_map(|value| value.to_str().ok())
+        // Browsers send non-ASCII cookie values as raw bytes and, over HTTP/1.1, all
+        // cookies in one header. Like Go, skip such a cookie instead of the header.
+        .flat_map(|value| value.as_bytes().split(|&byte| byte == b';'))
+        .filter_map(|pair| {
+            std::str::from_utf8(pair)
+                .ok()
+                .filter(|pair| pair.is_ascii())
+        })
         .flat_map(Cookie::split_parse)
         .flatten()
         .find(|cookie| cookie.name() == name)
@@ -254,13 +399,15 @@ impl App {
         if self.from_foreign_origin(&parts.method, &parts.headers, secure, &host) {
             return None;
         }
-        self.cookie_session(&parts.headers).await
+        self.cookie_session(parts).await
     }
 
     /// Also used after the logout handler's own origin checks.
-    pub async fn cookie_session(&self, headers: &HeaderMap) -> Option<Session> {
+    pub async fn cookie_session(&self, parts: &Parts) -> Option<Session> {
         let codec = self.sessions.as_ref()?;
-        let value = cookie_value(headers, SESSION_COOKIE)?;
+        let (_, secure) =
+            self.cookie_flags(&parts.headers, &parts.extensions, &request_host(parts));
+        let value = cookie_value(&parts.headers, session_cookie_name(secure))?;
         let session: Session = codec.open(SESSION_COOKIE, &value)?;
         (!self.session_revoked(&session.id).await).then_some(session)
     }
@@ -302,19 +449,172 @@ impl App {
         allowed.is_empty() || allowed.iter().any(|a| a.eq_ignore_ascii_case(domain))
     }
 
-    /// Enforces `require_auth` for retrieval and deletion.
-    pub fn check_access(&self, secret: &Secret, session: Option<&Session>) -> Result<(), Abort> {
+    /// Creating restricted secrets is an opt-in business feature that needs
+    /// OIDC and verified addresses: a recipient match must rest on one. Startup
+    /// enforces the configuration; these checks keep it fail-closed when the
+    /// app is built otherwise. Opening existing ones depends on none of this.
+    pub fn restricted_recipients_enabled(&self) -> bool {
+        self.settings.restricted_recipients
+            && self.recipients.is_some()
+            && self.license.currently_valid()
+            && !self.settings.allow_unverified_email
+    }
+
+    /// Whether recipients may prove their address with an emailed code. Codes
+    /// already granted stop working when this turns off. Like opening, it does
+    /// not depend on the license: a lapse must not strand existing secrets.
+    pub fn recipient_codes_enabled(&self) -> bool {
+        self.settings.recipient_email_code && self.recipients.is_some() && self.mail.is_some()
+    }
+
+    /// Whether `email` is offered a code: only an address outside the allowed
+    /// domains. Anyone who can sign in must; without allowed domains nobody
+    /// can be told apart, so nobody gets a code.
+    pub fn code_eligible(&self, email: &str) -> bool {
+        self.recipient_codes_enabled()
+            && !self.settings.allowed_email_domains.is_empty()
+            && !self.email_allowed(email)
+    }
+
+    /// The cookie that lets `email` open the record under `db_key`, served at `path`.
+    pub fn grant_cookie(
+        &self,
+        parts: &Parts,
+        path: &str,
+        db_key: &str,
+        email: &str,
+    ) -> Option<HeaderValue> {
+        let sealed = self
+            .recipients
+            .as_ref()?
+            .seal(&grant_name(db_key), &email, GRANT_TTL)?;
+        let (same_site, secure) =
+            self.cookie_flags(&parts.headers, &parts.extensions, &request_host(parts));
+        let cookie = Cookie::build((grant_cookie_name(secure), sealed))
+            .path(path.to_owned())
+            .http_only(true)
+            .secure(secure)
+            .same_site(same_site)
+            .max_age(cookie::time::Duration::seconds(GRANT_TTL))
+            .build();
+        HeaderValue::from_str(&cookie.to_string()).ok()
+    }
+
+    /// The recipient a verified code admits to the record under `db_key`.
+    pub fn grant_session(&self, parts: &Parts, db_key: &str) -> Option<Session> {
+        if !self.recipient_codes_enabled() {
+            return None;
+        }
+        let codec = self.recipients.as_ref()?;
+        let secure = is_secure(self, &parts.headers, &parts.extensions);
+        let host = request_host(parts);
+        if self.from_foreign_origin(&parts.method, &parts.headers, secure, &host) {
+            return None;
+        }
+        let (_, secure) = self.cookie_flags(&parts.headers, &parts.extensions, &host);
+        let value = cookie_value(&parts.headers, grant_cookie_name(secure))?;
+        let email: String = codec.open(&grant_name(db_key), &value)?;
+        Some(Session {
+            id: String::new(),
+            sub: String::new(),
+            email,
+            name: String::new(),
+            email_verified: true,
+            api_token: false,
+            email_code: true,
+        })
+    }
+
+    /// Who opens the record under `db_key`: a code's recipient, else the session.
+    pub async fn viewer_session(&self, parts: &Parts, db_key: &str) -> Option<Session> {
+        match self.grant_session(parts, db_key) {
+            Some(grant) => Some(grant),
+            None => self.session(parts).await,
+        }
+    }
+
+    /// Seals who may open the record stored under `db_key`.
+    pub fn seal_restriction(
+        &self,
+        db_key: &str,
+        restriction: &Restriction,
+        lifetime: i32,
+    ) -> Option<String> {
+        self.recipients.as_ref()?.seal(
+            &restriction_name(db_key),
+            restriction,
+            i64::from(lifetime) + SEAL_MARGIN,
+        )
+    }
+
+    /// Seals the viewer recorded on the receipt of secret `id`.
+    pub fn seal_viewer(&self, id: &str, email: &str, lifetime: i32) -> Option<String> {
+        self.recipients
+            .as_ref()?
+            .seal(&viewer_name(id), &email, i64::from(lifetime) + SEAL_MARGIN)
+    }
+
+    pub fn open_viewer(&self, id: &str, sealed: &str) -> Option<String> {
+        self.recipients.as_ref()?.open(&viewer_name(id), sealed)
+    }
+
+    /// Who may open the record stored under `db_key`.
+    pub fn recipients(&self, db_key: &str, secret: &Secret) -> Recipients {
+        let Some(sealed) = secret.restriction.as_deref() else {
+            return Recipients::Anyone;
+        };
+        self.recipients
+            .as_ref()
+            .and_then(|codec| codec.open(&restriction_name(db_key), sealed))
+            .map_or(Recipients::Unreadable, Recipients::Restricted)
+    }
+
+    /// Enforces the recipient restriction, or else `require_auth`, for retrieval
+    /// and deletion of the record stored under `db_key`.
+    pub fn check_access(
+        &self,
+        db_key: &str,
+        secret: &Secret,
+        session: Option<&Session>,
+    ) -> Result<(), Abort> {
+        let recipients = self.recipients(db_key, secret);
+        if !matches!(recipients, Recipients::Anyone) {
+            let session = session.ok_or(Abort::RecipientRequired)?;
+            // A token never reads one, and a match must rest on a verified
+            // address: one the identity provider vouches for, or a mailbox
+            // that received a code while codes are on.
+            let vouched = if session.email_code {
+                self.recipient_codes_enabled()
+            } else {
+                self.email_allowed(&session.email)
+            };
+            let permitted = !session.api_token
+                && session.email_verified
+                && vouched
+                && matches!(&recipients, Recipients::Restricted(r) if r.permits(session));
+            return if permitted {
+                Ok(())
+            } else {
+                Err(Abort::NotRecipient)
+            };
+        }
         if !secret.require_auth {
             return Ok(());
         }
         let session = session.ok_or(Abort::Unauthenticated)?;
-        if !self.email_allowed(&session.email) {
+        // A code only ever opens the restricted secret it was sent for.
+        if session.email_code {
+            return Err(Abort::Unauthenticated);
+        }
+        // A token's name is operator-chosen and may look like an email address;
+        // protected records demand an interactive sign-in regardless.
+        if session.api_token || !self.email_allowed(&session.email) {
             return Err(Abort::DomainForbidden);
         }
         Ok(())
     }
 
-    fn api_token_session(&self, headers: &HeaderMap) -> Option<Session> {
+    pub(crate) fn api_token_session(&self, headers: &HeaderMap) -> Option<Session> {
         if self.settings.api_tokens.is_empty() {
             return None;
         }
@@ -329,6 +629,9 @@ impl App {
                 sub: format!("api-token:{}", token.name),
                 email: format!("service:{}", token.name),
                 name: token.name.clone(),
+                email_verified: false,
+                api_token: true,
+                email_code: false,
             })
     }
 
@@ -369,6 +672,29 @@ impl App {
     }
 }
 
+/// The name the session cookie is set under, and the only one it is read under: over
+/// HTTPS a cookie under the bare name, even a live session, may have been planted by
+/// another host of the same site. Browsers reject the prefix on a cookie that is not
+/// `Secure`, so plain HTTP keeps the bare name.
+fn session_cookie_name(secure: bool) -> &'static str {
+    if secure {
+        HOST_SESSION_COOKIE
+    } else {
+        SESSION_COOKIE
+    }
+}
+
+/// The flow cookie's name on the wire. When the cookie is `Secure` it carries the
+/// `__Host-` prefix: browsers accept such a cookie only with `Path=/` and without
+/// `Domain`, so another host of the same site cannot plant one that is sent first.
+fn flow_cookie_name(secure: bool) -> &'static str {
+    if secure {
+        "__Host-yopass_oidc_flow"
+    } else {
+        FLOW_COOKIE
+    }
+}
+
 fn set_cookie(
     response: &mut Response,
     name: &'static str,
@@ -389,7 +715,7 @@ fn set_cookie(
     }
 }
 
-/// Answers 401/403 before a gated creation route runs. Machine clients may use an
+/// Answers 401/403 before a gated route runs. Machine clients may use an
 /// API bearer token; those are service accounts, so domain rules do not apply.
 pub async fn require_auth(
     State((app, event)): State<(Arc<App>, &'static str)>,
@@ -399,6 +725,10 @@ pub async fn require_auth(
     let (mut parts, body) = request.into_parts();
     if let Some(session) = app.api_token_session(&parts.headers) {
         parts.extensions.insert(session);
+        return next.run(Request::from_parts(parts, body)).await;
+    }
+    if let Some(grant) = grant_for_viewing_route(&app, &mut parts).await {
+        parts.extensions.insert(grant);
         return next.run(Request::from_parts(parts, body)).await;
     }
     let ip = client_ip(&app, &parts.headers, &parts.extensions);
@@ -424,6 +754,21 @@ pub async fn require_auth(
     next.run(Request::from_parts(parts, body)).await
 }
 
+/// A code's grant counts as sign-in only for viewing the secret it was sent for.
+async fn grant_for_viewing_route(app: &App, parts: &mut Parts) -> Option<Session> {
+    if parts.method != Method::GET {
+        return None;
+    }
+    let template = parts.extensions.get::<MatchedPath>()?.as_str().to_owned();
+    let kind = match template.as_str() {
+        "/secret/{key}" | "/secret/{key}/status" => Kind::Text,
+        "/file/{key}" | "/file/{key}/status" => Kind::File,
+        _ => return None,
+    };
+    let PathKey(key) = PathKey::from_request_parts(parts, &()).await.ok()?;
+    app.grant_session(parts, &kind.db_key(&key))
+}
+
 type OidcClient = CoreClient<
     EndpointSet,
     EndpointNotSet,
@@ -439,7 +784,25 @@ pub struct OidcConfig {
     pub client_secret: String,
     pub redirect_url: String,
     pub session_key: String,
+    /// HTTP client for every request to the provider (discovery, keys, token,
+    /// userinfo), for programs that embed the server as a library and need to
+    /// control how those connections are made. `None` builds the default one.
+    /// A supplied client should keep redirects off
+    /// (`reqwest::redirect::Policy::none()`): following them would be an SSRF
+    /// vector. It should also set a timeout.
+    pub http_client: Option<reqwest::Client>,
+    /// Approves or refuses each endpoint the discovery document names (keys,
+    /// token, userinfo) before any request is made to it, for programs that
+    /// embed the server as a library and need to vet where those requests go.
+    /// A URL with an IP literal host never reaches a client's DNS resolver, so
+    /// resolver-based filtering alone cannot cover it. `Err` carries the reason
+    /// and fails discovery. It runs once, at discovery: keys fetched again later
+    /// come from the URL approved then. `None` allows every endpoint.
+    pub endpoint_check: Option<EndpointCheck>,
 }
+
+/// Decides whether a discovered OIDC endpoint may be requested; `Err` says why not.
+pub type EndpointCheck = Arc<dyn Fn(&url::Url) -> Result<(), String> + Send + Sync>;
 
 pub struct Oidc {
     client: OidcClient,
@@ -451,8 +814,13 @@ pub struct Oidc {
     jwks_fresh_for: Duration,
     userinfo_url: Option<String>,
     flow: CookieCodec,
+    exchanges: tokio::sync::Semaphore,
+    waiting: tokio::sync::Semaphore,
+    exchange_wait: Duration,
 }
 
+/// How far ahead of our clock an ID token's issue time may be.
+const ID_TOKEN_CLOCK_SKEW: Duration = Duration::from_secs(300);
 /// Keys are refetched after this, so one the provider withdrew stops being trusted.
 const JWKS_FRESH_FOR: Duration = Duration::from_secs(3600);
 /// How long keys outlive failed refetches, so a key endpoint outage does not stop
@@ -528,7 +896,7 @@ async fn read_limited(mut response: reqwest::Response) -> Result<Vec<u8>, HttpEr
         .await
         .map_err(|e| HttpError(e.without_url().to_string()))?
     {
-        if body.len() + chunk.len() > MAX_USERINFO_BYTES {
+        if body.len() + chunk.len() > MAX_OIDC_RESPONSE_BYTES {
             return Err(HttpError("OIDC provider response too large".into()));
         }
         body.extend_from_slice(&chunk);
@@ -561,12 +929,45 @@ struct UserInfo {
     email_verified: bool,
     #[serde(default)]
     name: String,
+    /// The verified ID token's claims, for `--oidc-verified-email-claim`.
+    #[serde(skip)]
+    id_token: serde_json::Value,
+}
+
+/// The claims of an ID token. Does not verify it: `complete` does that first.
+fn id_token_payload(jwt: &str) -> serde_json::Value {
+    jwt.split('.')
+        .nth(1)
+        .and_then(|part| URL_SAFE_NO_PAD.decode(part).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Whether the ID token claim an operator named vouches for `email`, for
+/// providers without `email_verified`. A flag (Microsoft Entra ID's `xms_edov`)
+/// speaks for the token's own `email`, so that must be the address signing in.
+/// Any other value must hold the address itself (`verified_primary_email`).
+fn claim_verifies_email(id_token: &serde_json::Value, claim: &str, email: &str) -> bool {
+    use serde_json::Value;
+    let is_email =
+        |v: &Value| !email.is_empty() && v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(email));
+    match &id_token[claim] {
+        Value::Array(addresses) => addresses.iter().any(is_email),
+        // Entra ID is not consistent about how it encodes the flag.
+        Value::String(flag) if flag == "1" || flag.eq_ignore_ascii_case("true") => {
+            is_email(&id_token["email"])
+        }
+        Value::Bool(true) => is_email(&id_token["email"]),
+        address => is_email(address),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
 enum CallbackError {
     #[error("invalid callback")]
     Rejected(&'static str),
+    #[error("too many logins in progress")]
+    Busy,
 }
 
 impl Oidc {
@@ -579,21 +980,66 @@ impl Oidc {
                 "oidc-issuer, oidc-client-id, and oidc-redirect-url are all required".into(),
             );
         }
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            // OIDC clients must not follow redirects: that would be an SSRF vector.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| format!("failed to build OIDC client: {e}"))?;
+        let http = match &config.http_client {
+            Some(client) => client.clone(),
+            None => reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                // The default keeps every connection a burst of callbacks opened.
+                .pool_max_idle_per_host(MAX_IDLE_PROVIDER_CONNECTIONS)
+                // OIDC clients must not follow redirects: that would be an SSRF vector.
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| format!("failed to build OIDC client: {e}"))?,
+        };
         let issuer = IssuerUrl::new(config.issuer.clone())
             .map_err(|e| format!("invalid oidc-issuer: {e}"))?;
+        let check = |name: &str, url: &url::Url| match &config.endpoint_check {
+            Some(allows) => {
+                allows(url).map_err(|reason| format!("OIDC {name} {url} refused: {reason}"))
+            }
+            None => Ok(()),
+        };
+        // An issuer this cannot be built from fails discovery itself.
+        let document = issuer.join(".well-known/openid-configuration").ok();
         let client_ref = http.clone();
-        let metadata = CoreProviderMetadata::discover_async(issuer.clone(), &move |request| {
-            let client = client_ref.clone();
-            async move { oidc_http(&client, request).await }
-        })
+        // The library's error hides why a request failed, so a refusal is kept here.
+        let refused = OnceLock::new();
+        let document_fetched = AtomicBool::new(false);
+        let metadata = CoreProviderMetadata::discover_async(
+            issuer.clone(),
+            &|request: openidconnect::HttpRequest| {
+                let client = client_ref.clone();
+                // Discovery fetches the keys itself, so whatever it requests after the
+                // discovery document is checked before it is sent, that URL included.
+                let url = url::Url::parse(&request.uri().to_string()).ok();
+                let first_fetch = url.is_some()
+                    && url == document
+                    && !document_fetched.swap(true, Ordering::Relaxed);
+                let checked = if config.endpoint_check.is_none() || first_fetch {
+                    Ok(())
+                } else {
+                    let not_a_url = Err("OIDC jwks_uri is not a URL".to_owned());
+                    url.map_or(not_a_url, |url| check("jwks_uri", &url))
+                }
+                .map_err(|reason| {
+                    let _ = refused.set(reason.clone());
+                    HttpError(reason)
+                });
+                async move {
+                    checked?;
+                    oidc_http(&client, request).await
+                }
+            },
+        )
         .await
-        .map_err(|e| format!("failed to discover OIDC provider: {e}"))?;
+        .map_err(|e| match refused.get() {
+            Some(reason) => reason.clone(),
+            None => format!("failed to discover OIDC provider: {e}"),
+        })?;
+        let token = metadata.token_endpoint().map(|url| url.url());
+        token.map_or(Ok(()), |url| check("token_endpoint", url))?;
+        let userinfo = metadata.userinfo_endpoint().map(|url| url.url());
+        userinfo.map_or(Ok(()), |url| check("userinfo_endpoint", url))?;
         let jwks_uri = metadata.jwks_uri().clone();
         // Discovery fetched these already, and it fails without them.
         let keys = metadata.jwks().clone();
@@ -633,12 +1079,21 @@ impl Oidc {
             jwks_fresh_for: JWKS_FRESH_FOR,
             userinfo_url,
             flow: CookieCodec::derive(&config.session_key, "yopass-oidc-flow"),
+            exchanges: tokio::sync::Semaphore::new(MAX_PROVIDER_EXCHANGES),
+            waiting: tokio::sync::Semaphore::new(MAX_WAITING_EXCHANGES),
+            exchange_wait: EXCHANGE_WAIT,
         })
     }
 
     /// Overrides the minimum time between key fetches.
     pub fn with_jwks_refetch_after(mut self, interval: Duration) -> Self {
         self.jwks_refetch_after = interval;
+        self
+    }
+
+    /// How long a callback waits for an exchange slot, shortened by tests.
+    pub fn with_exchange_wait(mut self, wait: Duration) -> Self {
+        self.exchange_wait = wait;
         self
     }
 
@@ -678,7 +1133,9 @@ impl Oidc {
     }
 
     /// Only asymmetric algorithms: HS256 and "none" could be forged with nothing
-    /// more than the client secret, or nothing at all.
+    /// more than the client secret, or nothing at all. Tokens issued in the future,
+    /// beyond clock skew, are refused. Extra audiences are allowed; `complete`
+    /// checks `azp` for them.
     fn id_token_verifier(&self, keys: CoreJsonWebKeySet) -> CoreIdTokenVerifier<'static> {
         CoreIdTokenVerifier::new_public_client(
             self.client.client_id().clone(),
@@ -696,6 +1153,20 @@ impl Oidc {
             CoreJwsSigningAlgorithm::EcdsaP384Sha384,
             CoreJwsSigningAlgorithm::EdDsa,
         ])
+        // Zitadel and others add their own IDs (e.g. a project) to `aud`. The client
+        // ID must still be there; `azp` is checked in `complete`.
+        .set_other_audience_verifier_fn(|_| true)
+        .set_issue_time_verifier_fn(|iat| {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            // exp already bounds old tokens; this refuses ones issued in the future.
+            if iat.timestamp() > now + ID_TOKEN_CLOCK_SKEW.as_secs() as i64 {
+                Err(format!("ID token issued in the future: {iat}"))
+            } else {
+                Ok(())
+            }
+        })
     }
 
     fn begin(&self) -> Option<(String, String)> {
@@ -725,6 +1196,17 @@ impl Oidc {
 
     /// Exchanges the code, verifies the ID token and returns the userinfo claims.
     async fn complete(&self, flow: FlowState, code: String) -> Result<UserInfo, CallbackError> {
+        // The permit covers every provider request below: token, key refetch, userinfo.
+        let waiting = self
+            .waiting
+            .try_acquire()
+            .map_err(|_| CallbackError::Busy)?;
+        let Ok(Ok(_permit)) =
+            tokio::time::timeout(self.exchange_wait, self.exchanges.acquire()).await
+        else {
+            return Err(CallbackError::Busy);
+        };
+        drop(waiting);
         let http = self.http.clone();
         let exchange = move |request| {
             let client = http.clone();
@@ -757,12 +1239,22 @@ impl Oidc {
             other => other,
         }
         .map_err(|_| CallbackError::Rejected("invalid ID token"))?;
+        // A token for another client that lists us as an extra audience is not ours.
+        // Several audiences need `azp` to say which one it was issued to, as in Go.
+        let issued_to_us = match claims.authorized_party() {
+            Some(azp) => azp.as_str() == self.client.client_id().as_str(),
+            None => claims.audiences().len() == 1,
+        };
+        if !issued_to_us {
+            return Err(CallbackError::Rejected("ID token issued to another client"));
+        }
         let subject = claims.subject().to_string();
-        let info = self.userinfo(tokens.access_token()).await?;
+        let mut info = self.userinfo(tokens.access_token()).await?;
         // The spec requires this: userinfo for another subject must not be used.
         if !info.sub.is_empty() && info.sub != subject {
             return Err(CallbackError::Rejected("userinfo subject mismatch"));
         }
+        info.id_token = id_token_payload(&id_token.to_string());
         Ok(info)
     }
 
@@ -806,7 +1298,7 @@ pub async fn login(State(app): State<Arc<App>>, parts: Parts) -> Response {
     // Lax is required: the provider's redirect back is a cross-site navigation.
     set_cookie(
         &mut response,
-        FLOW_COOKIE,
+        flow_cookie_name(secure),
         sealed,
         SameSite::Lax,
         secure,
@@ -828,8 +1320,7 @@ pub async fn callback(
     query: Result<Query<CallbackParams>, QueryRejection>,
     parts: Parts,
 ) -> Response {
-    let ip = client_ip(&app, &parts.headers, &parts.extensions);
-    let mut audit = Auditor::new(app.audit(), "auth.callback_failed", ip, None);
+    let mut audit = auditor(&app, &parts, "auth.callback_failed", None);
     let reject = |audit: &Auditor| {
         audit.denied("OIDC callback rejected before userinfo");
         json_error(StatusCode::UNAUTHORIZED, "Invalid OIDC response")
@@ -837,7 +1328,9 @@ pub async fn callback(
     let (Some(oidc), Ok(Query(params))) = (&app.oidc, query) else {
         return reject(&audit);
     };
-    let flow: Option<FlowState> = cookie_value(&parts.headers, FLOW_COOKIE)
+    let (same_site, secure) =
+        app.cookie_flags(&parts.headers, &parts.extensions, &request_host(&parts));
+    let flow: Option<FlowState> = cookie_value(&parts.headers, flow_cookie_name(secure))
         .and_then(|value| oidc.flow.open(FLOW_COOKIE, &value));
     let (Some(flow), Some(code), Some(state)) = (flow, params.code, params.state) else {
         return reject(&audit);
@@ -851,6 +1344,14 @@ pub async fn callback(
             tracing::info!(reason, "OIDC callback rejected");
             return reject(&audit);
         }
+        Err(CallbackError::Busy) => {
+            tracing::info!("OIDC callback refused: too many logins in progress");
+            audit.failure("too many logins in progress");
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Too many logins in progress, try again",
+            );
+        }
     };
     if info.sub.is_empty() {
         tracing::error!("OIDC userinfo missing subject claim");
@@ -858,7 +1359,10 @@ pub async fn callback(
         return json_error(StatusCode::UNAUTHORIZED, "Invalid OIDC response");
     }
     audit.set_user(&info.email, &info.sub);
-    if !app.settings.allow_unverified_email && !info.email_verified {
+    let claim = &app.settings.verified_email_claim;
+    let email_verified = info.email_verified
+        || (!claim.is_empty() && claim_verifies_email(&info.id_token, claim, &info.email));
+    if !app.settings.allow_unverified_email && !email_verified {
         tracing::info!("login rejected: email not verified by OIDC provider");
         audit.denied("email not verified");
         return (
@@ -881,6 +1385,9 @@ pub async fn callback(
         sub: info.sub,
         email: info.email,
         name: info.name,
+        email_verified,
+        api_token: false,
+        email_code: false,
     };
     let sealed = app
         .sessions
@@ -894,15 +1401,17 @@ pub async fn callback(
             "Failed to create session",
         );
     };
+    // The new cookie overwrites the old session's, so logout could never revoke it.
+    if let Some(old) = app.cookie_session(&parts).await {
+        app.revoke_session(&old.id).await;
+    }
     audit
         .with_event("auth.callback_success")
         .success(Fields::default());
-    let (same_site, secure) =
-        app.cookie_flags(&parts.headers, &parts.extensions, &request_host(&parts));
     let mut response = found(&app.home_url());
     set_cookie(
         &mut response,
-        SESSION_COOKIE,
+        session_cookie_name(secure),
         sealed,
         same_site,
         secure,
@@ -910,7 +1419,7 @@ pub async fn callback(
     );
     set_cookie(
         &mut response,
-        FLOW_COOKIE,
+        flow_cookie_name(secure),
         String::new(),
         SameSite::Lax,
         secure,
@@ -934,7 +1443,7 @@ pub async fn logout(State(app): State<Arc<App>>, parts: Parts) -> Response {
             return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
         }
     }
-    let session = app.cookie_session(&parts.headers).await;
+    let session = app.cookie_session(&parts).await;
     if let Some(session) = &session {
         app.revoke_session(&session.id).await;
     }
@@ -945,7 +1454,7 @@ pub async fn logout(State(app): State<Arc<App>>, parts: Parts) -> Response {
     let mut response = found(&app.home_url());
     set_cookie(
         &mut response,
-        SESSION_COOKIE,
+        session_cookie_name(secure),
         String::new(),
         same_site,
         secure,
@@ -1037,6 +1546,22 @@ mod tests {
         assert_eq!(bearer_token(&headers("Basic abc")), None);
         assert_eq!(bearer_token(&headers("Bearer ")), None);
         assert_eq!(bearer_token(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn cookie_parsing_survives_non_ascii_neighbours() {
+        for line in [
+            &b"menu=caf\xc3\xa9; s=1"[..],
+            b"s=1; menu=caf\xe9",
+            b"a=\xff; s=1; b=\xc3",
+            // A non-ASCII cookie of the same name is skipped for the next one.
+            b"s=\xc3\xa9; s=1",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(COOKIE, HeaderValue::from_bytes(line).unwrap());
+            assert_eq!(cookie_value(&headers, "s").as_deref(), Some("1"));
+            assert_eq!(cookie_value(&headers, "menu"), None);
+        }
     }
 
     #[test]

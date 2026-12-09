@@ -167,4 +167,13 @@ test.describe('Read-Only Mode', () => {
       page.locator('h2:has-text("Zugangsdaten sicher an FilmOrbit schicken")'),
     ).toBeVisible();
   });
+
+  test('DISABLE_FEATURES hides the features section', async ({ page }) => {
+    await mockAPI.mockConfigEndpoint({ DISABLE_FEATURES: true });
+    await page.goto('/');
+    await page.waitForLoadState('networkidle');
+    await expect(
+      page.locator('h2:has-text("Zugangsdaten sicher an FilmOrbit schicken")'),
+    ).toHaveCount(0);
+  });
 });

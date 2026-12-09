@@ -3,17 +3,18 @@
 //! outcomes to responses and audit records.
 
 use crate::app::{App, RECEIPT_KEY_PREFIX, STREAM_KEY_PREFIX};
-use crate::auth::Session;
+use crate::auth::{Recipients, Session};
 use crate::db::{Abort, DbError, Secret};
 use crate::files::{ByteStream, FileError, is_too_large};
-use crate::util::{generate_token, now_unix, redact_error, redact_secret_id, seconds_until};
+use crate::util::{generate_token, lock, now_unix, redact_error, redact_secret_id, seconds_until};
+use crate::webhook::{KIND_FILE, KIND_SECRET};
 use bytes::Bytes;
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -25,7 +26,21 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn db_key(self, id: &str) -> String {
+    fn as_str(self) -> &'static str {
+        match self {
+            Kind::Text => "text",
+            Kind::File => "file",
+        }
+    }
+
+    pub fn webhook_kind(self) -> &'static str {
+        match self {
+            Kind::Text => KIND_SECRET,
+            Kind::File => KIND_FILE,
+        }
+    }
+
+    pub fn db_key(self, id: &str) -> String {
         match self {
             Kind::Text => id.to_owned(),
             Kind::File => format!("{STREAM_KEY_PREFIX}{id}"),
@@ -53,6 +68,33 @@ pub enum AccessError {
     FileMissing,
 }
 
+/// What to record about the first view of a new secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Track<'a> {
+    Nothing,
+    Receipt,
+    /// A receipt that also mails the sealed address it is given.
+    ReceiptAndMail(&'a str),
+}
+
+impl<'a> Track<'a> {
+    /// A sealed address always comes with a receipt: the mail fires on it.
+    pub fn new(receipt: bool, mail_to: Option<&'a str>) -> Self {
+        match mail_to {
+            Some(sealed) => Self::ReceiptAndMail(sealed),
+            None if receipt => Self::Receipt,
+            None => Self::Nothing,
+        }
+    }
+
+    fn mail_to(self) -> Option<&'a str> {
+        match self {
+            Self::ReceiptAndMail(sealed) => Some(sealed),
+            Self::Nothing | Self::Receipt => None,
+        }
+    }
+}
+
 const STATE_PENDING: &str = "pending";
 const STATE_VIEWED: &str = "viewed";
 
@@ -65,10 +107,103 @@ pub(crate) struct Receipt {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub viewed_at: i64,
     pub expires_at: i64,
+    /// The sealed address to mail on the first view, dropped once used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<String>,
+    /// The sealed email of a restricted secret's first viewer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer: Option<String>,
+    /// How that viewer proved their identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_method: Option<String>,
+}
+
+/// Who is opening a restricted secret.
+pub(crate) struct Viewer {
+    email: String,
+    creator: bool,
+    access_method: &'static str,
+}
+
+/// The viewer of a restricted secret `session` was already granted access to.
+fn viewer(app: &App, db_key: &str, secret: &Secret, session: Option<&Session>) -> Option<Viewer> {
+    let Recipients::Restricted(restriction) = app.recipients(db_key, secret) else {
+        return None;
+    };
+    let session = session?;
+    Some(Viewer {
+        creator: restriction.is_creator(session),
+        email: session.email.clone(),
+        access_method: session.access_method(),
+    })
+}
+
+/// Binds the recipient of a multi-view secret to the account that first opens
+/// it. One-time secrets are gone after that view and need no binding. A file's
+/// deadline is counted from its upload start, so binding may shorten it slightly.
+async fn bind_recipient(
+    app: &App,
+    db_key: &str,
+    secret: &Secret,
+    session: Option<&Session>,
+) -> Result<(), AccessError> {
+    let (Some(session), Recipients::Restricted(restriction)) =
+        (session, app.recipients(db_key, secret))
+    else {
+        return Ok(());
+    };
+    if secret.one_time || !restriction.needs_binding(session) {
+        return Ok(());
+    }
+    let result = app
+        .db
+        .update(db_key, &|mut record| {
+            let Recipients::Restricted(mut restriction) = app.recipients(db_key, &record) else {
+                return Err(DbError::Aborted(Abort::NotRecipient));
+            };
+            if !restriction.needs_binding(session) {
+                // Bound concurrently: refuse here, before a receipt could name this account.
+                let abort = if restriction.permits(session) {
+                    Abort::Unchanged
+                } else {
+                    Abort::NotRecipient
+                };
+                return Err(DbError::Aborted(abort));
+            }
+            // Computed once: a later zero would persist the record forever.
+            let ttl = seconds_until(restriction.expires_at);
+            if ttl == 0 {
+                return Err(DbError::NotFound);
+            }
+            restriction.recipient_sub.clone_from(&session.sub);
+            record.restriction = app.seal_restriction(db_key, &restriction, ttl);
+            if record.restriction.is_none() {
+                return Err(DbError::Backend("failed to seal recipient".into()));
+            }
+            record.expiration = ttl;
+            Ok(record)
+        })
+        .await;
+    match result {
+        Ok(()) | Err(DbError::Aborted(Abort::Unchanged)) => Ok(()),
+        Err(DbError::Aborted(abort)) => Err(AccessError::Denied(abort)),
+        Err(DbError::NotFound) => Err(AccessError::NotFound),
+        Err(error) => {
+            tracing::error!(
+                error = redact_error(&error, db_key),
+                "Unable to bind recipient"
+            );
+            Err(AccessError::DbUnavailable)
+        }
+    }
 }
 
 fn is_zero(value: &i64) -> bool {
     *value == 0
+}
+
+fn receipt_key(id: &str) -> String {
+    format!("{RECEIPT_KEY_PREFIX}{id}")
 }
 
 fn parse_receipt(record: &Secret) -> Option<Receipt> {
@@ -86,6 +221,7 @@ async fn create_receipt(
     id: &str,
     one_time: bool,
     expiration: i32,
+    notify: Option<&str>,
 ) -> Result<String, DbError> {
     let (token, token_hash) = generate_token();
     let now = now_unix();
@@ -97,25 +233,32 @@ async fn create_receipt(
         created_at: now,
         viewed_at: 0,
         expires_at: now + ttl,
+        notify: notify.map(str::to_owned),
+        viewer: None,
+        access_method: None,
     };
-    let message = serde_json::to_string(&receipt).map_err(|e| DbError::Backend(e.to_string()))?;
+    let message = serde_json::to_string(&receipt)?;
     let record = Secret {
         message,
         expiration: ttl.min(i64::from(i32::MAX)) as i32,
         ..Secret::default()
     };
-    app.db
-        .put(&format!("{RECEIPT_KEY_PREFIX}{id}"), &record)
-        .await?;
+    app.db.put(&receipt_key(id), &record).await?;
     Ok(token)
 }
 
 /// Records authorized access, including on read-only instances. A missing,
-/// invalid, expired or already viewed receipt is not an error.
-async fn mark_receipt_viewed(app: &App, id: &str) -> Result<(), DbError> {
+/// invalid, expired or already viewed receipt is not an error. Returns the
+/// receipt when this call is the one that marked it viewed.
+async fn mark_receipt_viewed(
+    app: &App,
+    id: &str,
+    viewer: Option<&Viewer>,
+) -> Result<Option<Receipt>, DbError> {
+    let viewed = Mutex::new(None);
     let result = app
         .db
-        .update(&format!("{RECEIPT_KEY_PREFIX}{id}"), &|record| {
+        .update(&receipt_key(id), &|record| {
             let unchanged = || DbError::Aborted(Abort::Unchanged);
             let mut receipt = parse_receipt(&record).ok_or_else(unchanged)?;
             // Computed once: a zero would persist an expired receipt forever.
@@ -125,17 +268,25 @@ async fn mark_receipt_viewed(app: &App, id: &str) -> Result<(), DbError> {
             }
             receipt.state = STATE_VIEWED.into();
             receipt.viewed_at = now_unix();
+            if let Some(viewer) = viewer {
+                receipt.viewer = app.seal_viewer(id, &viewer.email, ttl);
+                receipt.access_method = Some(viewer.access_method.into());
+            }
+            let notify = receipt.notify.take();
+            let message = serde_json::to_string(&receipt)?;
+            receipt.notify = notify;
+            *lock(&viewed) = Some(receipt);
             Ok(Secret {
-                message: serde_json::to_string(&receipt)
-                    .map_err(|e| DbError::Backend(e.to_string()))?,
+                message,
                 expiration: ttl,
                 ..Secret::default()
             })
         })
         .await;
     match result {
-        Err(DbError::Aborted(Abort::Unchanged) | DbError::NotFound) => Ok(()),
-        other => other,
+        Ok(()) => Ok(viewed.into_inner().unwrap_or_else(|e| e.into_inner())),
+        Err(DbError::Aborted(Abort::Unchanged) | DbError::NotFound) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -144,7 +295,7 @@ pub(crate) struct ReceiptLookupFailed;
 
 /// The unexpired receipt of a secret, if it has one.
 pub(crate) async fn receipt(app: &App, id: &str) -> Result<Option<Receipt>, ReceiptLookupFailed> {
-    match app.db.status(&format!("{RECEIPT_KEY_PREFIX}{id}")).await {
+    match app.db.status(&receipt_key(id)).await {
         Ok(record) => Ok(parse_receipt(&record).filter(|r| seconds_until(r.expires_at) > 0)),
         Err(DbError::NotFound) => Ok(None),
         Err(error) => {
@@ -169,23 +320,23 @@ pub enum StoreError {
     ReceiptWrite,
 }
 
-/// Stores a text secret under `id`, with a receipt when asked. Returns the
-/// receipt token.
+/// Stores a text secret under `id`, with a receipt when `track` asks for one.
+/// Returns the receipt token.
 pub async fn store_text(
     app: &App,
     id: &str,
     secret: &Secret,
-    receipt: bool,
+    track: Track<'_>,
 ) -> Result<Option<String>, StoreError> {
     if let Err(error) = app.db.put(id, secret).await {
         tracing::error!(error = redact_error(&error, id), "Unable to store secret");
         return Err(StoreError::SecretWrite);
     }
-    if !receipt {
+    if track == Track::Nothing {
         return Ok(None);
     }
     // Start the receipt TTL after storage so it cannot expire before the secret.
-    match create_receipt(app, id, secret.one_time, secret.expiration).await {
+    match create_receipt(app, id, secret.one_time, secret.expiration, track.mail_to()).await {
         Ok(token) => Ok(Some(token)),
         Err(error) => {
             tracing::error!(
@@ -212,14 +363,14 @@ pub struct Upload {
 }
 
 /// Stores a file under `id`: the blob in the file store, `meta` (its lifetime
-/// and access policy) in the database, and a receipt when asked.
+/// and access policy) in the database, and a receipt when `track` asks for one.
 /// Returns the receipt token.
 pub async fn store_file(
     app: &App,
     id: &str,
     upload: Upload,
     meta: &Secret,
-    receipt: bool,
+    track: Track<'_>,
 ) -> Result<Option<String>, StoreError> {
     let Some(files) = &app.files else {
         return Err(StoreError::FileWrite);
@@ -263,11 +414,11 @@ pub async fn store_file(
         }
         return Err(StoreError::MetadataWrite);
     }
-    if !receipt {
+    if track == Track::Nothing {
         return Ok(None);
     }
     // Start the receipt TTL after upload so it cannot expire before the file.
-    match create_receipt(app, id, meta.one_time, meta.expiration).await {
+    match create_receipt(app, id, meta.one_time, meta.expiration, track.mail_to()).await {
         Ok(token) => Ok(Some(token)),
         Err(error) => {
             tracing::error!(
@@ -315,20 +466,33 @@ async fn claim(
     kind: Kind,
     id: &str,
     session: Option<&Session>,
+    viewer: Option<&Viewer>,
 ) -> Result<Secret, AccessError> {
-    if let Err(error) = mark_receipt_viewed(app, id).await {
-        tracing::error!(
-            error = redact_error(&error, id),
-            "Unable to store viewed read receipt"
-        );
-        return Err(AccessError::ReceiptUnavailable);
+    match mark_receipt_viewed(app, id, viewer).await {
+        // Mailed on the receipt's transition, so the mail and the receipt agree.
+        // A creator viewing their own secret needs no mail about it.
+        Ok(viewed) => {
+            if let Some(receipt) = viewed.filter(|receipt| receipt.notify.is_some())
+                && !viewer.is_some_and(|viewer| viewer.creator)
+                && let Some(mailer) = app.mailer_or_warn(id)
+            {
+                mailer.secret_viewed(id, kind.as_str(), &receipt);
+            }
+        }
+        Err(error) => {
+            tracing::error!(
+                error = redact_error(&error, id),
+                "Unable to store viewed read receipt"
+            );
+            return Err(AccessError::ReceiptUnavailable);
+        }
     }
 
     let claim_attempted = AtomicBool::new(false);
     let result = app
         .db
         .get_authorized(&kind.db_key(id), &|snapshot| {
-            app.check_access(snapshot, session)?;
+            app.check_access(&kind.db_key(id), snapshot, session)?;
             claim_attempted.store(snapshot.one_time, Ordering::Relaxed);
             Ok(())
         })
@@ -361,9 +525,12 @@ pub async fn read_text(
     session: Option<&Session>,
 ) -> Result<Secret, AccessError> {
     let secret = lookup(app, Kind::Text, id).await?;
-    app.check_access(&secret, session)
+    let db_key = Kind::Text.db_key(id);
+    app.check_access(&db_key, &secret, session)
         .map_err(AccessError::Denied)?;
-    claim(app, Kind::Text, id, session).await
+    bind_recipient(app, &db_key, &secret, session).await?;
+    let viewer = viewer(app, &db_key, &secret, session);
+    claim(app, Kind::Text, id, session, viewer.as_ref()).await
 }
 
 /// A claimed file. Dropping `content` deletes the blob of a one-time file,
@@ -386,8 +553,11 @@ pub async fn open_file(
     // Open before claiming: a transient storage failure must leave a one-time
     // link retryable. Check access first; the claim rechecks its own snapshot.
     let meta = lookup(app, Kind::File, id).await?;
-    app.check_access(&meta, session)
+    let db_key = Kind::File.db_key(id);
+    app.check_access(&db_key, &meta, session)
         .map_err(AccessError::Denied)?;
+    bind_recipient(app, &db_key, &meta, session).await?;
+    let viewer = viewer(app, &db_key, &meta, session);
     let Some(files) = &app.files else {
         return Err(AccessError::FileStoreUnavailable);
     };
@@ -398,7 +568,7 @@ pub async fn open_file(
             match app
                 .db
                 .delete_authorized(&Kind::File.db_key(id), &|snapshot| {
-                    app.check_access(snapshot, session)
+                    app.check_access(&db_key, snapshot, session)
                 })
                 .await
             {
@@ -420,7 +590,7 @@ pub async fn open_file(
         }
     };
 
-    let meta = claim(app, Kind::File, id, session).await?;
+    let meta = claim(app, Kind::File, id, session, viewer.as_ref()).await?;
     let content: ByteStream = if meta.one_time {
         Box::pin(DeleteAfterDelivery {
             inner: content,
@@ -505,7 +675,7 @@ pub async fn revoke(
     let deleted = app
         .db
         .delete_authorized(&kind.db_key(id), &|snapshot| {
-            app.check_access(snapshot, session)
+            app.check_access(&kind.db_key(id), snapshot, session)
         })
         .await;
     match deleted {

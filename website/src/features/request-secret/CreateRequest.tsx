@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { QRCodeSVG } from 'qrcode.react';
 import { ExpirationSelector } from '@shared/components/ExpirationSelector';
@@ -8,17 +8,26 @@ import {
   validExpiration,
 } from '@shared/lib/expiration';
 import { useConfig } from '@shared/hooks/useConfig';
+import { useAuth } from '@shared/hooks/useAuth';
 import { useCopy } from '@shared/hooks/useCopy';
-import { generateRequestKeyPair } from '@shared/lib/crypto';
+import { encryptMessage, generateRequestKeyPair } from '@shared/lib/crypto';
+import { randomString } from '@shared/lib/random';
 import { createSecretRequest } from '@shared/lib/api';
-import { saveStoredRequest } from '@shared/lib/requestStore';
-import { CheckCircleIcon, InfoIcon } from '@shared/components/icons';
+import { MAX_LABEL_LENGTH, saveStoredRequest } from '@shared/lib/requestStore';
+import {
+  CheckCircleIcon,
+  CopyIcon,
+  LockIcon,
+  QrCodeIcon,
+} from '@shared/components/icons';
 import { requestLink, shortFingerprint } from './requestLink';
-import ValueBox from '@shared/components/ValueBox';
+import { formatDateTime } from '@shared/lib/dateFormat';
+import { useDateFormat } from '@shared/hooks/useDateFormat';
 
 interface CreatedRequest {
   id: string;
   fingerprint: string;
+  labelKey?: string;
   expiresAt: number;
 }
 
@@ -27,6 +36,14 @@ export default function CreateRequest() {
   const config = useConfig();
   const [label, setLabel] = useState('');
   const [note, setNote] = useState('');
+  const [noteOpen, setNoteOpen] = useState(false);
+  const noteRef = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (noteOpen) noteRef.current?.focus();
+  }, [noteOpen]);
+  const { isAuthenticated } = useAuth();
+  const canEmailNotify = config.EMAIL_NOTIFICATIONS && isAuthenticated;
+  const [emailNotify, setEmailNotify] = useState(false);
   const maxNoteLength = config.MAX_REQUEST_NOTE_LENGTH;
   // Counted like the server: trimmed, in code points (not UTF-16 units, which
   // is what textarea maxLength would count). Over the limit, the counter turns
@@ -39,6 +56,7 @@ export default function CreateRequest() {
   const [created, setCreated] = useState<CreatedRequest | null>(null);
   const { copy, isCopied } = useCopy();
   const [showQr, setShowQr] = useState(false);
+  const [dateFormat] = useDateFormat();
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -65,12 +83,24 @@ export default function CreateRequest() {
         );
         return;
       }
+      // The server stores only ciphertext of the label and note. One key
+      // covers both and travels in the link fragment, which it never sees.
+      const labelText = label.trim();
+      const noteText = (maxNoteLength && note.trim()) || '';
+      // Every link gets a key, also with nothing to encrypt: without one the
+      // responder would be shown any plain text the server returned.
+      const labelKey = randomString();
+      async function seal(text: string) {
+        if (!text) return undefined;
+        return (await encryptMessage(text, labelKey, config.ARGON2)) as string;
+      }
       const { data, message } = await createSecretRequest(
         {
           public_key: keyPair.publicKey,
-          label: label.trim() || undefined,
-          note: (maxNoteLength && note.trim()) || undefined,
+          label: await seal(labelText),
+          note: await seal(noteText),
           expiration: ttl,
+          notify: (canEmailNotify && emailNotify) || undefined,
         },
         config.OIDC_ENABLED,
       );
@@ -80,7 +110,8 @@ export default function CreateRequest() {
       }
       saveStoredRequest({
         id: data.id,
-        label: label.trim() || undefined,
+        label: labelText || undefined,
+        labelKey,
         privateKey: keyPair.privateKey,
         publicKey: keyPair.publicKey,
         fingerprint: keyPair.fingerprint,
@@ -91,6 +122,7 @@ export default function CreateRequest() {
       setCreated({
         id: data.id,
         fingerprint: keyPair.fingerprint,
+        labelKey,
         expiresAt: data.expires_at,
       });
     } catch {
@@ -105,7 +137,25 @@ export default function CreateRequest() {
       config.PUBLIC_URL,
       created.id,
       shortFingerprint(created.fingerprint),
+      created.labelKey,
     );
+    const steps = [
+      {
+        title: t('request.resultStep1Title'),
+        text: t('request.resultStep1Text'),
+        expiry: t('request.expiresAt', {
+          date: formatDateTime(created.expiresAt, dateFormat),
+        }),
+      },
+      {
+        title: t('request.resultStep2Title'),
+        text: t('request.resultStep2Text'),
+      },
+      {
+        title: t('request.resultStep3Title'),
+        text: t('request.resultStep3Text'),
+      },
+    ];
     return (
       <>
         <div className="flex items-center gap-3 mb-2">
@@ -121,50 +171,79 @@ export default function CreateRequest() {
           {t('request.resultSubtitle')}
         </p>
         <div
-          className="mb-4 p-5 bg-base-200/50 border border-base-300 rounded-lg animate-result-enter"
+          className="mb-8 animate-result-enter"
           style={{ animationDelay: '120ms' }}
         >
-          <div className="font-semibold text-base mb-1 text-base-content">
-            {t('request.resultLinkLabel')}
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2 p-2 bg-base-200/50 border border-base-300 rounded-lg">
+            {/* Links stay LTR in every language; only the page around them flips. */}
+            <div dir="ltr" className="flex-1 min-w-0 px-2 py-1">
+              <code className="text-sm font-mono break-all leading-relaxed">
+                {link}
+              </code>
+            </div>
+            <div className="flex gap-2 shrink-0">
+              <button
+                type="button"
+                className="btn btn-square btn-outline border-base-300 bg-base-100"
+                aria-label={
+                  showQr ? t('secret.hideQrCode') : t('secret.showQrCode')
+                }
+                aria-expanded={showQr}
+                onClick={() => setShowQr(!showQr)}
+              >
+                <QrCodeIcon className="h-5 w-5" />
+              </button>
+              <button
+                type="button"
+                className={`btn flex-1 sm:flex-none font-medium transition-all duration-200 ${isCopied() ? 'btn-success' : 'btn-primary'}`}
+                onClick={() => copy(link)}
+              >
+                <CopyIcon className="h-5 w-5" />
+                {isCopied() ? t('common.copied') : t('request.buttonCopyLink')}
+              </button>
+            </div>
           </div>
-          <div className="text-sm text-base-content/70 mb-4">
-            {t('request.resultLinkDescription')}
-          </div>
-          <div className="flex items-start gap-3">
-            <button
-              className={`btn btn-sm font-medium transition-all duration-200 shrink-0 mt-1 ${isCopied() ? 'btn-success' : 'btn-primary'}`}
-              onClick={() => copy(link)}
-            >
-              {isCopied() ? t('common.copied') : t('common.copy')}
-            </button>
-            <ValueBox value={link} />
-          </div>
-          <button
-            className="btn btn-ghost btn-sm mt-3"
-            onClick={() => setShowQr(!showQr)}
-          >
-            {showQr ? t('secret.hideQrCode') : t('secret.showQrCode')}
-          </button>
           {showQr && (
             <div className="flex justify-center mt-3 p-4 bg-white rounded-lg w-fit mx-auto">
               <QRCodeSVG value={link} size={180} />
             </div>
           )}
         </div>
-        <div className="alert alert-info shadow-sm mb-6">
-          <InfoIcon className="w-6 h-6 shrink-0" />
-          <span className="text-sm">{t('request.resultKeyNotice')}</span>
-        </div>
-        <div className="flex justify-center gap-3">
-          <a href="#/requests" className="btn btn-primary px-8 font-medium">
+        <h3 className="text-sm font-semibold text-base-content/70 mb-3">
+          {t('request.resultNextTitle')}
+        </h3>
+        {/* role="list": Safari drops list semantics once list-style is none. */}
+        <ol role="list" className="grid gap-5 sm:grid-cols-3 mb-6">
+          {steps.map((step, i) => (
+            <li key={step.title}>
+              <div className="flex items-center gap-2 mb-1">
+                <span
+                  aria-hidden="true"
+                  className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-bold ${i === 0 ? 'bg-primary text-primary-content' : 'bg-base-300 text-base-content'}`}
+                >
+                  {i + 1}
+                </span>
+                <span className="font-semibold">{step.title}</span>
+              </div>
+              <p className="text-sm text-base-content/70">{step.text}</p>
+              {step.expiry && (
+                <p className="text-sm text-base-content/70">{step.expiry}</p>
+              )}
+            </li>
+          ))}
+        </ol>
+        <div className="flex flex-wrap items-center gap-3 pt-6 border-t border-base-300">
+          <a href="#/requests" className="btn btn-outline px-6 font-medium">
             {t('request.buttonGoToList')}
           </a>
           <button
-            className="btn btn-ghost px-8 font-medium"
+            className="btn btn-ghost px-6 font-medium"
             onClick={() => {
               setCreated(null);
               setLabel('');
               setNote('');
+              setNoteOpen(false);
+              setShowQr(false);
             }}
           >
             {t('request.buttonCreateAnother')}
@@ -191,55 +270,96 @@ export default function CreateRequest() {
             <span>{error}</span>
           </div>
         )}
-        <div className="form-control">
-          <label className="label" htmlFor="request-label">
-            <span className="label-text">{t('request.inputLabelLabel')}</span>
-          </label>
-          <input
-            id="request-label"
-            dir="ltr"
-            type="text"
-            maxLength={100}
-            className="content-input input input-bordered w-full text-base focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 bg-base-100"
-            value={label}
-            onChange={e => setLabel(e.target.value)}
-            placeholder={t('request.inputLabelPlaceholder')}
-          />
-          <p className="text-xs text-base-content/60 mt-2">
-            {t('request.inputLabelHint')}
+        <div className="p-4 bg-base-200/50 border border-base-300 rounded-lg">
+          <p
+            id="request-fields-notice"
+            className="flex items-start gap-2 text-sm text-base-content/80"
+          >
+            <LockIcon className="w-5 h-5 shrink-0" />
+            <span>
+              {maxNoteLength
+                ? t('request.fieldsNotice')
+                : t('request.inputLabelHint')}
+            </span>
           </p>
-        </div>
-        {maxNoteLength ? (
-          <div className="form-control mt-4">
-            <label className="label" htmlFor="request-note">
-              <span className="label-text">{t('request.inputNoteLabel')}</span>
+          <div className="form-control mt-2">
+            <label className="label" htmlFor="request-label">
+              <span className="label-text">{t('request.inputLabelLabel')}</span>
             </label>
-            <textarea
-              id="request-note"
+            <input
+              id="request-label"
               dir="ltr"
-              rows={3}
-              className="content-input textarea textarea-bordered w-full text-base focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 bg-base-100"
-              value={note}
-              onChange={e => setNote(e.target.value)}
-              placeholder={t('request.inputNotePlaceholder')}
-              aria-describedby="request-note-hint"
-              aria-invalid={noteTooLong}
+              type="text"
+              maxLength={MAX_LABEL_LENGTH}
+              className="content-input input input-bordered w-full text-base focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 bg-base-100"
+              value={label}
+              onChange={e => setLabel(e.target.value)}
+              placeholder={t('request.inputLabelPlaceholder')}
+              aria-describedby="request-fields-notice"
             />
-            <div
-              id="request-note-hint"
-              className="flex justify-between gap-4 text-xs text-base-content/60 mt-2"
-            >
-              <span>{t('request.inputNoteHint')}</span>
-              <span
-                data-testid="request-note-count"
-                className={`shrink-0 tabular-nums${noteTooLong ? ' text-error font-semibold' : ''}`}
-              >
-                {noteLength}/{maxNoteLength}
-              </span>
-            </div>
           </div>
-        ) : null}
+          {maxNoteLength ? (
+            <>
+              {!noteOpen && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm text-primary mt-3 px-1 lg:hidden"
+                  onClick={() => setNoteOpen(true)}
+                >
+                  <span aria-hidden="true">+</span>
+                  {t('request.buttonAddNote')}
+                </button>
+              )}
+              {/* Collapsed on small screens to keep the form short; always open on large ones. */}
+              <div
+                className={`form-control mt-4 ${noteOpen ? '' : 'hidden lg:block'}`}
+              >
+                <label className="label" htmlFor="request-note">
+                  <span className="label-text">
+                    {t('request.inputNoteLabel')}
+                  </span>
+                </label>
+                <textarea
+                  id="request-note"
+                  ref={noteRef}
+                  dir="ltr"
+                  rows={3}
+                  className="content-input textarea textarea-bordered w-full text-base focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 bg-base-100"
+                  value={note}
+                  onChange={e => {
+                    setNote(e.target.value);
+                    // Keeps a note typed on a large screen open after shrinking, even once emptied.
+                    setNoteOpen(true);
+                  }}
+                  placeholder={t('request.inputNotePlaceholder')}
+                  aria-describedby="request-fields-notice request-note-count"
+                  aria-invalid={noteTooLong}
+                />
+                <div
+                  id="request-note-count"
+                  data-testid="request-note-count"
+                  className={`text-end text-xs mt-2 tabular-nums${noteTooLong ? ' text-error font-semibold' : ' text-base-content/60'}`}
+                >
+                  {noteLength}/{maxNoteLength}
+                </div>
+              </div>
+            </>
+          ) : null}
+        </div>
         <ExpirationSelector value={expiration} onChange={setExpiration} />
+        {canEmailNotify && (
+          <label className="cursor-pointer flex items-center space-x-3 p-2 mt-6 rounded-field hover:bg-base-200 transition-colors">
+            <input
+              type="checkbox"
+              className="checkbox checkbox-primary"
+              checked={emailNotify}
+              onChange={() => setEmailNotify(!emailNotify)}
+            />
+            <span className="label-text font-medium">
+              {t('request.inputEmailNotifyLabel')}
+            </span>
+          </label>
+        )}
         <div className="form-control mt-8">
           <button
             className="btn btn-primary w-full h-12 text-base font-semibold transition-all duration-200"

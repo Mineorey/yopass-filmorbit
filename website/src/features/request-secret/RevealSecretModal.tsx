@@ -1,4 +1,7 @@
 import { useTranslation } from 'react-i18next';
+import ShownText from '@shared/components/ShownText';
+import { isTruncated } from '@shared/lib/shownText';
+import { formatBytes } from '@shared/lib/formatBytes';
 
 export interface RevealedFile {
   data: Uint8Array<ArrayBuffer>;
@@ -10,28 +13,25 @@ export interface RevealedSecret {
   secret?: string;
   file?: RevealedFile;
   undecrypted?: boolean;
+  timedOut?: boolean;
 }
 
 interface RevealSecretModalProps {
   secret?: string;
   file?: RevealedFile;
   undecrypted?: boolean;
+  timedOut?: boolean;
   copied: boolean;
   onCopy: () => void;
   onDownload: () => void;
   onClose: () => void;
 }
 
-function formatBytes(size: number): string {
-  if (size < 1024) return `${size} B`;
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
-  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 export default function RevealSecretModal({
   secret,
   file,
   undecrypted,
+  timedOut,
   copied,
   onCopy,
   onDownload,
@@ -47,7 +47,16 @@ export default function RevealSecretModal({
         </p>
         {undecrypted && (
           <div className="alert alert-warning mb-4 text-sm" role="alert">
-            {t('request.errorDecryptFailed')}
+            {t(
+              timedOut
+                ? 'request.errorDecryptTimeout'
+                : 'request.errorDecryptFailed',
+            )}
+          </div>
+        )}
+        {!file && isTruncated(secret ?? '') && (
+          <div className="alert alert-warning mb-4 text-sm" role="alert">
+            {t('common.textTruncated', { button: t('common.copy') })}
           </div>
         )}
         {file ? (
@@ -80,7 +89,7 @@ export default function RevealSecretModal({
             dir="ltr"
             className="bg-base-200 border border-base-300 rounded-md p-4 text-sm whitespace-pre-wrap break-words max-h-72 overflow-y-auto"
           >
-            {secret}
+            <ShownText text={secret ?? ''} />
           </pre>
         )}
         <div className="modal-action">

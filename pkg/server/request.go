@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
@@ -41,10 +40,12 @@ const (
 const requestTokenHeader = "X-Yopass-Request-Token"
 
 const (
+	// Label characters, enforced by the web client. The server sees
+	// ciphertext only and caps its size instead.
 	maxRequestLabelLength = 100
 	maxPublicKeyLength    = 16 * 1024
 	// MaxRequestNoteLengthCap bounds --max-request-note-length (characters)
-	// to keep the plaintext note and the create request body small.
+	// to keep the note and the create request body small.
 	MaxRequestNoteLengthCap = 10000
 )
 
@@ -88,7 +89,7 @@ const (
 
 // isPGPPublicKey checks framing without verifying self-signatures: the server
 // only stores the key, and attacker-chosen DSA/ElGamal verification can take
-// minutes. The responder's client verifies the key before encryption.
+// minutes. The responder's web client accepts only Curve25519 keys.
 func isPGPPublicKey(content string) bool {
 	if content == "" || len(content) > maxPublicKeyLength {
 		return false
@@ -127,7 +128,15 @@ var (
 	errKeyRotated       = errors.New("secret request key rotated")
 	errAlreadyFulfilled = errors.New("secret request already fulfilled")
 	errInvalidToken     = errors.New("invalid request token")
+	errRecordTooLarge   = errors.New("secret request record too large")
 )
+
+// maxRequestRecordLength bounds a request record as the backend stores it.
+// Field limits count characters, but the record is JSON nested in JSON, where
+// an escaped character such as "<" takes up to seven bytes, and every request
+// route loads the whole record. 1MB is the Memcached item limit that
+// maxRequestFileSize is sized for.
+const maxRequestRecordLength = 1024 * 1024
 
 // loadRequest fetches and decodes a secret request from the database.
 func (y *Server) loadRequest(id string) (SecretRequest, error) {
@@ -178,7 +187,9 @@ func (y *Server) storeRequest(id string, r SecretRequest, ttl int32) error {
 // so lifecycle transitions are safe across multiple instances sharing one
 // backend. fn may return an error to abort the update; it is returned
 // unchanged. Records that fail validation (bad JSON, missing token hash,
-// expired) abort with errRequestNotFound.
+// expired) abort with errRequestNotFound, and an update that would store more
+// than maxRequestRecordLength (for a text record, twice --max-length if
+// larger) aborts with errRecordTooLarge.
 func (y *Server) updateRequest(id string, fn func(*SecretRequest) error) error {
 	return y.DB.Update(requestKeyPrefix+id, func(s yopass.Secret) (yopass.Secret, error) {
 		var r SecretRequest
@@ -199,10 +210,24 @@ func (y *Server) updateRequest(id string, fn func(*SecretRequest) error) error {
 		if err != nil {
 			return s, err
 		}
-		return yopass.Secret{
+		updated := yopass.Secret{
 			Message:    string(data),
 			Expiration: ttl,
-		}, nil
+		}
+		// Measure what the backends write, escaping included.
+		stored, err := updated.ToJSON()
+		if err != nil {
+			return s, err
+		}
+		limit := maxRequestRecordLength
+		if r.Kind != RequestSecretKindFile {
+			// Room for text answers an operator allows beyond 1MB.
+			limit = max(limit, 2*y.MaxLength)
+		}
+		if len(stored) > limit {
+			return s, errRecordTooLarge
+		}
+		return updated, nil
 	})
 }
 
@@ -224,10 +249,16 @@ func (y *Server) createSecretRequest(w http.ResponseWriter, request *http.Reques
 		Note       string `json:"note"`
 		Expiration int32  `json:"expiration"`
 	}
-	maxNote := max(y.MaxRequestNoteLength, 0)
-	// A note character is at most 12 bytes JSON-escaped (an escaped surrogate pair, e.g. "😀").
-	bodyLimit := int64(maxPublicKeyLength + 4096 + 12*maxNote)
-	if err := json.NewDecoder(http.MaxBytesReader(w, request.Body, bodyLimit)).Decode(&body); err != nil {
+	// Label and note arrive encrypted, so their limits are ciphertext byte
+	// caps sized for the longest plaintext (four UTF-8 bytes a character).
+	// The body limit doubles them: JSON escapes every armor line break.
+	maxLabel := maxArmoredFileLength(4 * maxRequestLabelLength)
+	var maxNote int64
+	if y.MaxRequestNoteLength > 0 {
+		maxNote = maxArmoredFileLength(4 * int64(y.MaxRequestNoteLength))
+	}
+	bodyLimit := maxPublicKeyLength + 4096 + 2*(maxLabel+maxNote)
+	if err := decodeJSONBody(w, request, bodyLimit, &body); err != nil {
 		audit.failure("unable to parse json")
 		jsonError(w, http.StatusBadRequest, "Unable to parse json")
 		return
@@ -243,17 +274,27 @@ func (y *Server) createSecretRequest(w http.ResponseWriter, request *http.Reques
 		return
 	}
 
-	if len(body.Label) > maxRequestLabelLength {
+	body.Label = strings.TrimSpace(body.Label)
+	if int64(len(body.Label)) > maxLabel {
 		audit.failure("label too long")
 		jsonError(w, http.StatusBadRequest, "Label is too long")
 		return
 	}
 
 	body.Note = strings.TrimSpace(body.Note)
-	if utf8.RuneCountInString(body.Note) > maxNote {
+	if int64(len(body.Note)) > maxNote {
 		audit.failure("note too long")
 		jsonError(w, http.StatusBadRequest, "Note is too long")
 		return
+	}
+
+	// No plaintext metadata in storage: the key stays in the link fragment.
+	for _, text := range []string{body.Label, body.Note} {
+		if text != "" && !isBarePGPMessage(text) {
+			audit.failure("label or note not PGP encrypted")
+			jsonError(w, http.StatusBadRequest, "Label and note must be encrypted by the client as OpenPGP messages; see the secret requests documentation")
+			return
+		}
 	}
 
 	id, err := yopass.GenerateID()
@@ -376,13 +417,12 @@ func (y *Server) fulfillSecretRequest(w http.ResponseWriter, request *http.Reque
 	audit := y.newAuditor("request.fulfilled", y.getRealClientIP(request), nil)
 	audit.setSecretID(id)
 
-	reader := http.MaxBytesReader(w, request.Body, y.fulfillRequestBodyLimit())
 	var body struct {
 		Message    string `json:"message"`
 		KeyVersion string `json:"key_version"`
 		Kind       string `json:"kind"`
 	}
-	if err := json.NewDecoder(reader).Decode(&body); err != nil {
+	if err := decodeJSONBody(w, request, y.fulfillRequestBodyLimit(), &body); err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
 			audit.failure("request body too large")
@@ -456,6 +496,14 @@ func (y *Server) fulfillSecretRequest(w http.ResponseWriter, request *http.Reque
 	case errors.Is(err, errKeyRotated):
 		audit.denied("request key changed")
 		jsonError(w, http.StatusPreconditionFailed, "Request key changed; open the new request link")
+		return
+	case errors.Is(err, errRecordTooLarge) && kind == RequestSecretKindFile:
+		audit.failure("file too large")
+		jsonError(w, http.StatusRequestEntityTooLarge, "File too large")
+		return
+	case errors.Is(err, errRecordTooLarge):
+		audit.failure("message too long")
+		jsonError(w, http.StatusBadRequest, "The encrypted message is too long")
 		return
 	case err != nil:
 		y.Logger.Error("Unable to store fulfilled request", zap.Error(err))
@@ -567,7 +615,7 @@ func (y *Server) rotateRequestKey(w http.ResponseWriter, request *http.Request) 
 	var body struct {
 		PublicKey string `json:"public_key"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, request.Body, maxPublicKeyLength+4096)).Decode(&body); err != nil {
+	if err := decodeJSONBody(w, request, maxPublicKeyLength+4096, &body); err != nil {
 		audit.failure("unable to parse json")
 		jsonError(w, http.StatusBadRequest, "Unable to parse json")
 		return
